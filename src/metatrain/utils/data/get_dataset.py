@@ -5,9 +5,9 @@ from metatensor.torch import TensorMap
 from omegaconf import DictConfig
 
 from .dataset import Dataset, DiskDataset, MemmapDataset
+from .ase_db_datasets import AseDBDatasetCustomized as AseDBDataset
 from .readers import read_extra_data, read_systems, read_targets
 from .target_info import TargetInfo
-
 
 def get_dataset(
     options: DictConfig,
@@ -38,6 +38,21 @@ def get_dataset(
         extra_data_info_dictionary = dataset.get_target_info(
             options.get("extra_data", {}), is_extra_data=True
         )
+    elif options["systems"]["read_from"].endswith(".aselmdb"): # fairchem asedbdataset
+        dataset = AseDBDataset(
+            conf_targets = options["targets"],
+            config = {
+                "src": options["systems"]["read_from"]
+            }
+        )
+        target_info_dictionary = {
+            'energy': dataset.conf_energy,
+            'non_conservative_force': dataset.conf_forces,
+            'non_conservative_stress': dataset.conf_stress,
+        }
+        dataset[0]
+        extra_data_info_dictionary = {}
+
     elif Path(options["systems"]["read_from"]).is_dir():  # memmap dataset
         dataset = MemmapDataset(options["systems"]["read_from"], options["targets"])
         target_info_dictionary = dataset.get_target_info()
