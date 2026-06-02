@@ -105,7 +105,8 @@ class AseDBDatasetCustomized(AseDBDataset):
             Labels(["xyz_2"], torch.arange(3).reshape(-1, 1)),
         ]
         properties = Labels("non_conservative_stress", torch.tensor([[0]]))
-        values = torch.tensor(atoms.calc.results['stress'], dtype=torch.float64)
+        stress = atoms.get_stress(voigt=False)
+        values = torch.tensor(stress, dtype=torch.float64)
         values = values.reshape(-1, 3, 3, 1)
         if atoms.cell.volume == 0 and not torch.all(torch.isnan(values)).item():
             raise ValueError(
