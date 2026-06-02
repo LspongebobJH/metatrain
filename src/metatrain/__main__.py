@@ -95,7 +95,7 @@ def main():
         _setup_wandb_logging(ROOT_LOGGER, args)
 
     with setup_logging(ROOT_LOGGER, log_file=log_file, level=level):
-        try:
+        # try: # jiahang: debug! for easy debugging, we replace try-catch
             if callable == "eval_model":
                 _prepare_eval_model_args(args)
                 eval_model(**args.__dict__)
@@ -107,18 +107,18 @@ def main():
                 train_model(**args.__dict__)
             else:
                 raise ValueError("internal error when selecting a sub-command")
-        except Exception as err:
-            logging.error(
-                "If the error message below is unclear, please help us improve it by "
-                "opening an issue at https://github.com/metatensor/metatrain/issues. "
-                "When opening the issue, please include the full traceback log from "
-                f"{str(error_file.absolute().resolve())!r}. Thank you!\n\n{err}"
-            )
+        # except Exception as err:
+        #     logging.error(
+        #         "If the error message below is unclear, please help us improve it by "
+        #         "opening an issue at https://github.com/metatensor/metatrain/issues. "
+        #         "When opening the issue, please include the full traceback log from "
+        #         f"{str(error_file.absolute().resolve())!r}. Thank you!\n\n{err}"
+        #     )
 
-            with open(error_file, "w") as f:
-                f.write(traceback.format_exc())
+        #     with open(error_file, "w") as f:
+        #         f.write(traceback.format_exc())
 
-            sys.exit(1)
+        #     sys.exit(1)
 
 
 if __name__ == "__main__":

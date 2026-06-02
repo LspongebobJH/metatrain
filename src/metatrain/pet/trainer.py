@@ -1,4 +1,4 @@
-import copy
+import copy, os, time
 import logging
 import math
 from pathlib import Path
@@ -435,8 +435,17 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 val_mae_calculator = MAEAccumulator(self.hypers["log_separate_blocks"])
 
             train_loss = 0.0
-            for batch in train_dataloader:
+            time_st = time.time() # jiahang: debug! temp time test, will remove later
+            for batch_idx, batch in enumerate(train_dataloader):
                 # Skip None batches (those outside batch_atom_bounds)
+
+                if batch_idx % 100 == 0 and os.getenv("LOCAL_RANK", 0) == 0:
+                    logging.info(
+                        f"Epoch {epoch}: batch {batch_idx}/{len(train_dataloader)}"
+                        f" ({time.time() - time_st:.2f}s)"
+                    )
+                    time_st = time.time()
+                    
                 if should_skip_batch(batch, is_distributed, device):
                     continue
 

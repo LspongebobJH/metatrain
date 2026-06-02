@@ -693,19 +693,20 @@ def train_model(
         "Intermediate checkpoints (if available): "
         f"{checkpoint_dir.absolute().resolve()}"
     )
-    try:
-        trainer.train(
-            model=model,
-            dtype=dtype,
-            devices=devices,
-            train_datasets=train_datasets,
-            val_datasets=val_datasets,
-            checkpoint_dir=str(checkpoint_dir),
-        )
-    except torch.cuda.OutOfMemoryError as e:
-        raise ArchitectureError(OutOfMemoryError(e)) from e
-    except Exception as e:
-        raise ArchitectureError(e) from e
+    # jiahang: debug! disable for debugging
+    # try:
+    trainer.train(
+        model=model,
+        dtype=dtype,
+        devices=devices,
+        train_datasets=train_datasets,
+        val_datasets=val_datasets,
+        checkpoint_dir=str(checkpoint_dir),
+    )
+    # except torch.cuda.OutOfMemoryError as e:
+    #     raise ArchitectureError(OutOfMemoryError(e)) from e
+    # except Exception as e:
+    #     raise ArchitectureError(e) from e
 
     if not is_main_process():
         return  # only save and evaluate on the main process
