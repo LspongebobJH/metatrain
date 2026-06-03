@@ -9,7 +9,7 @@ def is_main_process() -> bool:
     """
     if is_slurm():
         return is_slurm_main_process()
-    elif os.getenv("LOCAL_RANK", "0") == "0":
+    elif os.getenv("RANK", "0") == "0":
         return True
     else:
         return False

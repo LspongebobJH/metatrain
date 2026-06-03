@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "WebFetch(domain:docs.pytorch.org)",
+      "WebFetch(domain:docs.nvidia.com)",
+      "WebFetch(domain:pytorch-geometric.readthedocs.io)",
+      "WebFetch(domain:openreview.net)",
+      "WebFetch(domain:arxiv.org)",
+      "WebFetch(domain:github.com)"
+    ]
+  }
+}

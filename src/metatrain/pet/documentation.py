@@ -174,6 +174,7 @@ class TrainerHypers(TypedDict):
     distributed_port: int = 39591
     """Port for distributed communication among processes"""
     batch_size: int = 16
+    validation_batch_size: int = 16
     """The number of samples to use in each batch of training. This
     hyperparameter controls the tradeoff between training speed and memory usage. In
     general, larger batch sizes will lead to faster training, but might require more
@@ -188,8 +189,6 @@ class TrainerHypers(TypedDict):
 
     log_interval: int = 1
     """Interval to log training metrics, in epochs."""
-    validation_interval: int = 100
-    """Interval to evaluate validation metrics and save checkpoints, in optimizer steps."""
     atomic_baseline: FixedCompositionWeights = {}
     """The baselines for each target.
 

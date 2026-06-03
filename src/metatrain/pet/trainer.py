@@ -3,6 +3,7 @@ import logging
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Union, cast
+from tqdm import tqdm
 
 import torch
 from torch.optim.lr_scheduler import LambdaLR
@@ -359,7 +360,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
         else:
             val_dataloader = DataLoader(
                 dataset=val_loader_dataset,
-                batch_size=self.hypers["batch_size"],
+                batch_size=self.hypers["validation_batch_size"],
                 sampler=val_sampler,
                 shuffle=False,
                 drop_last=False,
@@ -420,13 +421,9 @@ class Trainer(TrainerInterface[TrainerHypers]):
         # Log the initial learning rate:
         logging.info(f"Base learning rate: {self.hypers['learning_rate']}")
 
-        validation_interval = self.hypers.get("validation_interval", 100)
-        if validation_interval <= 0:
-            raise ValueError("validation_interval must be greater than zero")
-
         validation_metric_logger: Optional[MetricLogger] = None
 
-        def run_validation(global_step: int) -> None:
+        def run_validation(epoch: int) -> None:
             if not is_main_process():
                 return
             nonlocal validation_metric_logger
@@ -443,7 +440,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
             with torch.set_grad_enabled(
                 any(target_info.gradients for target_info in train_targets.values())
             ):
-                for batch in val_dataloader:
+                for batch in tqdm(val_dataloader):
                     if should_skip_batch(batch, is_distributed, device):
                         continue
 
@@ -541,7 +538,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 )
             validation_metric_logger.log(
                 metrics=[finalized_val_info],
-                epoch=global_step,
+                epoch=epoch,
                 rank=rank,
                 learning_rate=optimizer.param_groups[0]["lr"],
             )
@@ -626,25 +623,12 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 if is_distributed:
                     # sum the loss over all processes
                     torch.distributed.all_reduce(train_loss_batch)
-                train_loss += train_loss_batch.item()
+                train_loss_batch_item = train_loss_batch.item()
+                train_loss += train_loss_batch_item
 
                 self.step += 1
-                if self.step % validation_interval == 0:
-                    run_validation(self.step)
-                    if is_distributed:
-                        torch.distributed.barrier()
-                    self.optimizer_state_dict = optimizer.state_dict()
-                    self.scheduler_state_dict = lr_scheduler.state_dict()
-                    self.epoch = epoch
-                    if rank == 0:
-                        self.save_checkpoint(
-                            (model.module if is_distributed else model),
-                            Path(checkpoint_dir) / f"model_{self.step}.ckpt",
-                        )
-
                 # Reapply scales and accumulate quantities for computing train metrics,
-                # but only if this is an epoch to log
-                if epoch == start_epoch or epoch % self.hypers["log_interval"] == 0:
+                if self.step % 10 == 0 and is_main_process():
                     scaled_predictions = (
                         model.module if is_distributed else model
                     ).scaler(
@@ -683,6 +667,55 @@ class Trainer(TrainerInterface[TrainerHypers]):
                             scaled_predictions, scaled_targets, extra_data
                         )
 
+                    finalized_train_info = train_rmse_calculator.finalize(
+                        not_per_atom=["positions_gradients"] + per_structure_targets,
+                        is_distributed=is_distributed,
+                        device=device,
+                    )
+                    if self.hypers["log_mae"]:
+                        finalized_train_info.update(
+                            train_mae_calculator.finalize(
+                                not_per_atom=["positions_gradients"]
+                                + per_structure_targets,
+                                is_distributed=is_distributed,
+                                device=device,
+                            )
+                        )
+
+                    finalized_train_info = {
+                        "loss": train_loss_batch,
+                        **finalized_train_info,
+                    }
+
+                    
+                    metric_logger = MetricLogger(
+                        log_obj=ROOT_LOGGER,
+                        dataset_info=(
+                            model.module if is_distributed else model
+                        ).dataset_info,
+                        initial_metrics=[finalized_train_info],
+                        names=["training"],
+                    )
+                    
+                    metric_logger.log(
+                        metrics=[finalized_train_info],
+                        epoch=epoch,
+                        rank=rank,
+                        learning_rate=optimizer.param_groups[0]["lr"],
+                    )
+
+            run_validation(epoch)
+            if is_distributed:
+                torch.distributed.barrier()
+            self.optimizer_state_dict = optimizer.state_dict()
+            self.scheduler_state_dict = lr_scheduler.state_dict()
+            self.epoch = epoch
+            if rank == 0:
+                self.save_checkpoint(
+                    (model.module if is_distributed else model),
+                    Path(checkpoint_dir) / f"model_{epoch}.ckpt",
+                )
+            
             # Compute train metrics if they are to be logged this epoch:
             if epoch == start_epoch or epoch % self.hypers["log_interval"] == 0:
                 finalized_train_info = train_rmse_calculator.finalize(
