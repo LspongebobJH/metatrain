@@ -189,6 +189,8 @@ filterwarnings = [
     "ignore:Second derivatives of the spherical harmonics with respect to the Cartesian coordinates were not requested at class creation.",
     # OldCompositionModel deprecation warning
     "ignore:`OldCompositionModel` composition model is deprecated. Please use `CompositionModel` instead.",
+    # Ray/FairChem dependency still emits this with newer Pydantic during import
+    "ignore:Using extra keyword arguments on `Field` is deprecated.*:pydantic.warnings.PydanticDeprecatedSince20",
     # We don't yet have a linux-aarch64 wheel on PyPI, so libgomp is not copied to
     # sphericart_torch.libs' by cibuildwheels
     "ignore:No libgomp shared library found in 'sphericart_torch.libs'.",

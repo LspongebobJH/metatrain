@@ -102,7 +102,6 @@ BASE_OPTIONS = OmegaConf.create(
         "device": "${default_device:}",
         "base_precision": "${default_precision:}",
         "seed": "${default_random_seed:}",
-        "test_set": 0.0,
     }
 )
 

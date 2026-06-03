@@ -1,5 +1,6 @@
 import argparse
 import copy
+import inspect
 import itertools
 import logging
 import os
@@ -7,12 +8,11 @@ import random
 import re
 import shutil
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Dict, Optional, Union
 
 import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
-from torch.utils.data import Subset
 
 from metatrain.utils.data import Dataset
 
@@ -24,13 +24,10 @@ from ..utils.architectures import (
 )
 from ..utils.data import (
     DatasetInfo,
-    TargetInfo,
     get_atomic_types,
     get_dataset,
     get_stats,
-    load_indices,
 )
-from ..utils.data.dataset import _save_indices, _train_test_random_split
 from ..utils.devices import pick_devices
 from ..utils.distributed.logging import is_main_process
 from ..utils.errors import ArchitectureError, OutOfMemoryError
@@ -51,40 +48,6 @@ from ..utils.pydantic import validate_base_options
 from .eval import _eval_targets
 from .export import _has_extensions
 from .formatter import CustomHelpFormatter
-
-
-def _is_indices_only_config(config: DictConfig) -> bool:
-    """Check if config is indices-only (no systems/targets, just indices).
-
-    This is used for validation_set and test_set configs that reference
-    the training source file via indices only.
-
-    :param config: The DictConfig to check.
-    :return: True if config is indices-only, False otherwise.
-    """
-    return (
-        isinstance(config, DictConfig)
-        and "indices" in config
-        and "systems" not in config
-    )
-
-
-def _validate_indices(indices: List[int], dataset_size: int, set_name: str) -> None:
-    """Validate indices are within dataset bounds.
-
-    :param indices: List of indices to validate
-    :param dataset_size: Size of the dataset
-    :param set_name: Name of the set (for error messages)
-    :raises ValueError: If indices are out of range
-    """
-    if not indices:
-        return  # Empty indices allowed (e.g., for empty val/test sets)
-    max_idx = max(indices)
-    if max_idx >= dataset_size:
-        raise ValueError(
-            f"{set_name} index {max_idx} out of range for "
-            f"dataset of size {dataset_size}"
-        )
 
 
 def _add_train_model_parser(subparser: argparse._SubParsersAction) -> None:
@@ -342,206 +305,23 @@ def train_model(
 
     logging.info("Setting up training set")
     options["training_set"] = expand_dataset_config(options["training_set"])
-
-    train_datasets = []
-    target_info_dict: Dict[str, TargetInfo] = {}
-    extra_data_info_dict: Dict[str, TargetInfo] = {}
-    for train_options in options["training_set"]:  # loop over training sets
-        dataset, target_info_dict_single, extra_data_info_dict_single = get_dataset(
-            train_options
-        )
-        train_datasets.append(dataset)
-
-        intersecting_keys = target_info_dict.keys() & target_info_dict_single.keys()
-        for key in intersecting_keys:
-            if target_info_dict[key] != target_info_dict_single[key]:
-                raise ValueError(
-                    f"Target information for key {key} differs between training sets. "
-                    f"Got {target_info_dict[key]} and {target_info_dict_single[key]}."
-                )
-        target_info_dict.update(target_info_dict_single)
-
-        intersecting_keys = (
-            extra_data_info_dict.keys() & extra_data_info_dict_single.keys()
-        )
-        for key in intersecting_keys:
-            if extra_data_info_dict[key] != extra_data_info_dict_single[key]:
-                raise ValueError(
-                    f"Extra data information for key {key} differs between training "
-                    f"sets. Got {extra_data_info_dict[key]} and"
-                    f" {extra_data_info_dict_single[key]}."
-                )
-        extra_data_info_dict.update(extra_data_info_dict_single)
-
-    # Store full datasets before any index-based filtering
-    # (needed when val/test use indices referencing training source)
-    full_datasets = list(train_datasets)
-
-    # Track explicit training indices (if specified in config)
-    explicit_train_indices: List[Optional[List[int]]] = [None] * len(train_datasets)
-
-    # Apply indices filtering to training set if specified
-    for i_dataset, train_options in enumerate(options["training_set"]):
-        if "indices" in train_options:
-            train_idx = load_indices(train_options["indices"])
-            _validate_indices(train_idx, len(full_datasets[i_dataset]), "Training set")
-            train_datasets[i_dataset] = Subset(full_datasets[i_dataset], train_idx)
-            explicit_train_indices[i_dataset] = train_idx
-
-    train_size = 1.0
+    train_options = options["training_set"][0]
+    train_dataset, target_info_dict, extra_data_info_dict = get_dataset(train_options)
 
     ############################
     # SET UP VALIDATION SET ####
     ############################
 
     logging.info("Setting up validation set")
-    val_datasets: List[Union[Dataset, Subset]] = []
-    train_indices: List[Optional[List[int]]] = []
-    val_indices: List[Optional[List[int]]] = []
+    options["validation_set"] = expand_dataset_config(options["validation_set"])
+    valid_options = options["validation_set"][0]
 
-    val_is_indices_only = _is_indices_only_config(options["validation_set"])
+    check_units(
+        actual_options=options["validation_set"],
+        desired_options=options["training_set"],
+    )
 
-    if isinstance(options["validation_set"], (int, float)):
-        val_size = options["validation_set"]
-        train_size -= val_size
-
-        for i_dataset, train_dataset in enumerate(train_datasets):
-            train_dataset_new, val_dataset = _train_test_random_split(
-                train_dataset=train_dataset,
-                train_size=train_size,
-                test_size=val_size,
-            )
-            train_datasets[i_dataset] = train_dataset_new
-            val_datasets.append(val_dataset)
-            # Remap indices to original space if training_set had explicit indices
-            orig_indices = explicit_train_indices[i_dataset]
-            if orig_indices is not None:
-                train_indices.append(
-                    [orig_indices[i] for i in train_dataset_new.indices]
-                )
-                val_indices.append([orig_indices[i] for i in val_dataset.indices])
-            else:
-                train_indices.append(train_dataset_new.indices)
-                val_indices.append(val_dataset.indices)
-    elif val_is_indices_only:
-        # Indices-only config only works for single dataset
-        if len(options["training_set"]) > 1:
-            raise ValueError(
-                "indices-only validation_set config is not supported with "
-                "multi-dataset training_set. "
-                "Use full config with systems/targets/indices for each dataset."
-            )
-        # Indices reference the training source file(s)
-        val_idx = load_indices(options["validation_set"]["indices"])
-        _validate_indices(val_idx, len(full_datasets[0]), "Validation set")
-        # Create subset from full dataset (not the potentially filtered train_datasets)
-        val_datasets.append(Subset(full_datasets[0], val_idx))
-        val_indices.append(val_idx)
-        # Use explicit training indices if they were specified
-        train_indices.append(explicit_train_indices[0])
-    else:
-        options["validation_set"] = expand_dataset_config(options["validation_set"])
-
-        if len(options["validation_set"]) != len(options["training_set"]):
-            raise ValueError(
-                f"Validation dataset with length {len(options['validation_set'])} has "
-                "a different size than the training datatset with length "
-                f"{len(options['training_set'])}."
-            )
-
-        check_units(
-            actual_options=options["validation_set"],
-            desired_options=options["training_set"],
-        )
-
-        for valid_options in options["validation_set"]:
-            dataset, _, _ = get_dataset(valid_options)
-            # Apply indices filtering if specified in the config
-            if "indices" in valid_options:
-                idx = load_indices(valid_options["indices"])
-                _validate_indices(idx, len(dataset), "Validation set")
-                dataset = Subset(dataset, idx)
-                val_indices.append(idx)
-            else:
-                val_indices.append(None)
-            val_datasets.append(dataset)
-            train_indices.append(None)
-
-    ############################
-    # SET UP TEST SET ##########
-    ############################
-
-    logging.info("Setting up test set")
-    test_datasets: List[Union[Dataset, Subset]] = []
-    test_indices: List[Optional[List[int]]] = []
-
-    test_is_indices_only = _is_indices_only_config(options.get("test_set"))
-
-    if isinstance(options["test_set"], (int, float)):
-        test_size = options["test_set"]
-        train_size -= test_size
-
-        for i_dataset, train_dataset in enumerate(train_datasets):
-            train_dataset_new, test_dataset = _train_test_random_split(
-                train_dataset=train_dataset,
-                train_size=train_size,
-                test_size=test_size,
-            )
-
-            train_datasets[i_dataset] = train_dataset_new
-            test_datasets.append(test_dataset)
-            there_was_no_validation_split = train_indices[i_dataset] is None
-            new_train_indices = (
-                train_dataset_new.indices
-                if there_was_no_validation_split
-                else [train_indices[i_dataset][i] for i in train_dataset_new.indices]  # type: ignore[index]
-            )
-            test_indices.append(
-                test_dataset.indices
-                if there_was_no_validation_split
-                else [train_indices[i_dataset][i] for i in test_dataset.indices]  # type: ignore[index]
-            )
-            train_indices[i_dataset] = new_train_indices
-    elif test_is_indices_only:
-        # Indices-only config only works for single dataset
-        if len(options["training_set"]) > 1:
-            raise ValueError(
-                "indices-only test_set config is not supported with "
-                "multi-dataset training_set. "
-                "Use full config with systems/targets/indices for each dataset."
-            )
-        # Indices reference the training source file(s)
-        test_idx = load_indices(options["test_set"]["indices"])
-        _validate_indices(test_idx, len(full_datasets[0]), "Test set")
-        # Create subset from full dataset
-        test_datasets.append(Subset(full_datasets[0], test_idx))
-        test_indices.append(test_idx)
-    else:
-        options["test_set"] = expand_dataset_config(options["test_set"])
-
-        if len(options["test_set"]) != len(options["training_set"]):
-            raise ValueError(
-                f"Test dataset with length {len(options['test_set'])} has a different "
-                f"size than the training datatset with length "
-                f"{len(options['training_set'])}."
-            )
-
-        check_units(
-            actual_options=options["test_set"],
-            desired_options=options["training_set"],
-        )
-
-        for test_options in options["test_set"]:
-            dataset, _, _ = get_dataset(test_options)
-            # Apply indices filtering if specified in the config
-            if "indices" in test_options:
-                idx = load_indices(test_options["indices"])
-                _validate_indices(idx, len(dataset), "Test set")
-                dataset = Subset(dataset, idx)
-                test_indices.append(idx)
-            else:
-                test_indices.append(None)
-            test_datasets.append(dataset)
+    val_dataset, _, _ = get_dataset(valid_options)
 
     # Expand loss options and finalize the hypers
     options = expand_loss_config(options)
@@ -553,19 +333,12 @@ def train_model(
         # options (including BASE_OPTIONS) to the logger now.
         _extend_wandb_config(options)
 
-    ############################################
-    # SAVE TRAIN, VALIDATION, TEST INDICES #####
-    ############################################
-
-    if is_main_process():
-        _save_indices(train_indices, val_indices, test_indices, checkpoint_dir)
-
     ###########################
     # CREATE DATASET_INFO #####
     ###########################
     if options["architecture"].get("atomic_types") is None:  # infer from datasets
         logging.info("Atomic types inferred from training and validation datasets")
-        atomic_types = get_atomic_types(train_datasets + val_datasets)
+        atomic_types = get_atomic_types([train_dataset, val_dataset])
     else:  # use explicitly defined atomic types
         logging.info("Atomic types explicitly defined in options.yaml")
         atomic_types = sorted(options["architecture"]["atomic_types"])
@@ -583,11 +356,11 @@ def train_model(
     # PRINT DATASET STATS #####
     ###########################
 
-    if sum(len(d) for d in train_datasets + val_datasets + test_datasets) < 1_000_000:
+    total_dataset_len = len(train_dataset) + len(val_dataset)
+    if total_dataset_len < 1_000_000:
         # only print stats if the datasets are not too large (avoids hanging)
-        _print_stats("Training", train_datasets, dataset_info)
-        _print_stats("Validation", val_datasets, dataset_info)
-        _print_stats("Test", test_datasets, dataset_info)
+        _print_stats("Training", train_dataset, dataset_info)
+        _print_stats("Validation", val_dataset, dataset_info)
     else:
         logging.info(
             "Datasets are too large (>1M total structures) to calculate statistics "
@@ -699,8 +472,8 @@ def train_model(
         model=model,
         dtype=dtype,
         devices=devices,
-        train_datasets=train_datasets,
-        val_datasets=val_datasets,
+        train_dataset=train_dataset,
+        val_dataset=val_dataset,
         checkpoint_dir=str(checkpoint_dir),
     )
     # except torch.cuda.OutOfMemoryError as e:
@@ -724,7 +497,7 @@ def train_model(
         raise ArchitectureError(e)
 
     if checkpoint_output.exists():
-        # Reload ensuring (best) model intended for inference
+        # Reload the checkpoint model intended for inference
         model = load_model(checkpoint_output)
 
         logging.info(f"Final checkpoint: {checkpoint_output.absolute().resolve()}")
@@ -789,47 +562,13 @@ def train_model(
     else:
         logging.info(f"Running final evaluation with batch size {batch_size}")
 
-    for i, train_dataset in enumerate(train_datasets):
-        if len(train_datasets) == 1:
-            extra_log_message = ""
-        else:
-            extra_log_message = f" with index {i}"
-
-        logging.info(f"Evaluating training dataset{extra_log_message}")
-        _eval_targets(
-            mts_atomistic_model,
-            train_dataset,
-            dataset_info.targets,
-            batch_size=batch_size,
-        )
-
-    for i, val_dataset in enumerate(val_datasets):
-        if len(val_datasets) == 1:
-            extra_log_message = ""
-        else:
-            extra_log_message = f" with index {i}"
-
-        logging.info(f"Evaluating validation dataset{extra_log_message}")
-        _eval_targets(
-            mts_atomistic_model,
-            val_dataset,
-            dataset_info.targets,
-            batch_size=batch_size,
-        )
-
-    for i, test_dataset in enumerate(test_datasets):
-        if len(test_datasets) == 1:
-            extra_log_message = ""
-        else:
-            extra_log_message = f" with index {i}"
-
-        logging.info(f"Evaluating test dataset{extra_log_message}")
-        _eval_targets(
-            mts_atomistic_model,
-            test_dataset,
-            dataset_info.targets,
-            batch_size=batch_size,
-        )
+    logging.info("Evaluating validation dataset")
+    _eval_targets(
+        mts_atomistic_model,
+        val_dataset,
+        dataset_info.targets,
+        batch_size=batch_size,
+    )
 
 
 def _get_batch_size_from_hypers(hypers: Union[Dict, DictConfig]) -> Optional[int]:
@@ -850,12 +589,5 @@ def _get_batch_size_from_hypers(hypers: Union[Dict, DictConfig]) -> Optional[int
     return None
 
 
-def _print_stats(name: str, datasets: List[Dataset], dataset_info: DatasetInfo) -> None:
-    # Prints statistics about the datasets
-
-    for i, dataset in enumerate(datasets):
-        if len(datasets) == 1:
-            index = ""
-        else:
-            index = f" {i}"
-        logging.info(f"{name} dataset{index}:\n    {get_stats(dataset, dataset_info)}")
+def _print_stats(name: str, dataset: Dataset, dataset_info: DatasetInfo) -> None:
+    logging.info(f"{name} dataset:\n    {get_stats(dataset, dataset_info)}")

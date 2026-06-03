@@ -52,7 +52,7 @@ class PET(ModelInterface[ModelHypers]):
         targets.
     """
 
-    __checkpoint_version__ = 13
+    __checkpoint_version__ = 14
     __supported_devices__ = ["cuda", "cpu"]
     __supported_dtypes__ = [torch.float32, torch.float64]
     __default_metadata__ = ModelMetadata(
@@ -1222,12 +1222,9 @@ class PET(ModelInterface[ModelHypers]):
         checkpoint: Dict[str, Any],
         context: Literal["restart", "finetune", "export"],
     ) -> "PET":
-        if context == "restart":
+        if context in {"restart", "finetune", "export"}:
             logging.info(f"Using latest model from epoch {checkpoint['epoch']}")
             model_state_dict = checkpoint["model_state_dict"]
-        elif context in {"finetune", "export"}:
-            logging.info(f"Using best model from epoch {checkpoint['best_epoch']}")
-            model_state_dict = checkpoint["best_model_state_dict"]
         else:
             raise ValueError("Unknown context tag for checkpoint loading!")
 
@@ -1451,9 +1448,7 @@ class PET(ModelInterface[ModelHypers]):
                 "dataset_info": self.dataset_info,
             },
             "epoch": None,
-            "best_epoch": None,
             "model_state_dict": model_state_dict,
-            "best_model_state_dict": self.state_dict(),
         }
         return checkpoint
 

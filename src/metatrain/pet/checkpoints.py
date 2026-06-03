@@ -290,6 +290,11 @@ def model_update_v12_v13(checkpoint: dict) -> None:
     update_per_property_scales(checkpoint)
 
 
+def model_update_v13_v14(checkpoint: dict) -> None:
+    checkpoint.pop("best_epoch", None)
+    checkpoint.pop("best_model_state_dict", None)
+
+
 ###########################
 # TRAINER #################
 ###########################
@@ -455,3 +460,13 @@ def trainer_update_v12_v13(checkpoint: dict) -> None:
     """
     checkpoint["train_hypers"]["max_atoms_per_batch"] = None
     checkpoint["train_hypers"]["min_atoms_per_batch"] = 0
+
+
+def trainer_update_v13_v14(checkpoint: dict) -> None:
+    checkpoint["step"] = checkpoint.get("step", 0)
+    checkpoint.pop("best_epoch", None)
+    checkpoint.pop("best_metric", None)
+    checkpoint.pop("best_model_state_dict", None)
+    checkpoint.pop("best_optimizer_state_dict", None)
+    checkpoint["train_hypers"].pop("best_model_metric", None)
+    checkpoint["train_hypers"].pop("checkpoint_interval", None)

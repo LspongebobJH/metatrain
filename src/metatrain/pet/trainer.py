@@ -13,12 +13,16 @@ from metatrain.utils.additive import get_remove_additive_transform
 from metatrain.utils.augmentation import RotationalAugmenter
 from metatrain.utils.data import (
     CollateFn,
-    CombinedDataLoader,
     Dataset,
     MaxAtomDistributedBatchSampler,
     get_num_workers,
     unpack_batch,
     validate_num_workers,
+)
+from metatrain.utils.data.ase_db_datasets import (
+    AseDBCollateFn,
+    AseDBRawDataset,
+    is_ase_db_dataset,
 )
 from metatrain.utils.data.atomic_basis_helpers import (
     get_prepare_atomic_basis_targets_transform,
@@ -32,7 +36,7 @@ from metatrain.utils.evaluate_model import evaluate_model
 from metatrain.utils.io import check_file_extension
 from metatrain.utils.logging import ROOT_LOGGER, MetricLogger
 from metatrain.utils.loss import LossAggregator, LossSpecification
-from metatrain.utils.metrics import MAEAccumulator, RMSEAccumulator, get_selected_metric
+from metatrain.utils.metrics import MAEAccumulator, RMSEAccumulator
 from metatrain.utils.neighbor_lists import (
     get_requested_neighbor_lists,
     get_system_with_neighbor_lists_transform,
@@ -40,6 +44,7 @@ from metatrain.utils.neighbor_lists import (
 from metatrain.utils.per_atom import average_by_num_atoms
 from metatrain.utils.scaler import get_remove_scale_transform
 from metatrain.utils.transfer import batch_to
+from metatrain.utils.distributed.logging import is_main_process
 
 from . import checkpoints
 from .documentation import TrainerHypers
@@ -81,7 +86,7 @@ def get_scheduler(
 
 
 class Trainer(TrainerInterface[TrainerHypers]):
-    __checkpoint_version__ = 13
+    __checkpoint_version__ = 14
 
     def __init__(self, hypers: TrainerHypers) -> None:
         super().__init__(hypers)
@@ -89,18 +94,15 @@ class Trainer(TrainerInterface[TrainerHypers]):
         self.optimizer_state_dict: Optional[Dict[str, Any]] = None
         self.scheduler_state_dict: Optional[Dict[str, Any]] = None
         self.epoch: Optional[int] = None
-        self.best_epoch: Optional[int] = None
-        self.best_metric: Optional[float] = None
-        self.best_model_state_dict: Optional[Dict[str, Any]] = None
-        self.best_optimizer_state_dict: Optional[Dict[str, Any]] = None
+        self.step: int = 0
 
     def train(
         self,
         model: PET,
         dtype: torch.dtype,
         devices: List[torch.device],
-        train_datasets: List[Union[Dataset, torch.utils.data.Subset]],
-        val_datasets: List[Union[Dataset, torch.utils.data.Subset]],
+        train_dataset: Dataset,
+        val_dataset: Dataset,
         checkpoint_dir: str,
     ) -> None:
         assert dtype in PET.__supported_dtypes__
@@ -183,7 +185,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
 
         logging.info("Calculating composition weights")
         model.additive_models[0].train_model(  # this is the composition model
-            train_datasets,
+            train_dataset,
             model.additive_models[1:],
             self.hypers["batch_size"],
             is_distributed,
@@ -194,7 +196,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
         if self.hypers["scale_targets"]:
             logging.info("Calculating scaling weights")
             model.scaler.train_model(
-                train_datasets,
+                train_dataset,
                 model.additive_models,
                 self.hypers["batch_size"],
                 is_distributed,
@@ -206,29 +208,23 @@ class Trainer(TrainerInterface[TrainerHypers]):
         logging.info("Setting up data loaders")
 
         if is_distributed:
-            train_samplers = [
-                DistributedSampler(
-                    train_dataset,
-                    num_replicas=world_size,
-                    rank=rank,
-                    shuffle=True,
-                    drop_last=True,
-                )
-                for train_dataset in train_datasets
-            ]
-            val_samplers = [
-                DistributedSampler(
-                    val_dataset,
-                    num_replicas=world_size,
-                    rank=rank,
-                    shuffle=False,
-                    drop_last=False,
-                )
-                for val_dataset in val_datasets
-            ]
+            train_sampler = DistributedSampler(
+                train_dataset,
+                num_replicas=world_size,
+                rank=rank,
+                shuffle=True,
+                drop_last=True,
+            )
+            val_sampler = DistributedSampler(
+                val_dataset,
+                num_replicas=world_size,
+                rank=rank,
+                shuffle=False,
+                drop_last=False,
+            )
         else:
-            train_samplers = [None] * len(train_datasets)
-            val_samplers = [None] * len(val_datasets)
+            train_sampler = None
+            val_sampler = None
 
         # Extract additive models and scaler and move them to CPU/float64 so they
         # can be used in the collate function
@@ -244,29 +240,42 @@ class Trainer(TrainerInterface[TrainerHypers]):
         model.scaler.scales_to(device=device, dtype=torch.float64)
 
         # Create collate functions:
+        collate_callables_train = [
+            atomic_basis_transform,
+            rotational_augmenter.apply_random_augmentations,
+            get_system_with_neighbor_lists_transform(requested_neighbor_lists),
+            get_remove_additive_transform(additive_models, train_targets),
+            get_remove_scale_transform(scaler),
+        ]
+        collate_callables_val = [
+            atomic_basis_transform,
+            get_system_with_neighbor_lists_transform(requested_neighbor_lists),
+            get_remove_additive_transform(additive_models, train_targets),
+            get_remove_scale_transform(scaler),
+        ]
+        target_keys = list(train_targets.keys())
         collate_fn_train = CollateFn(
-            target_keys=list(train_targets.keys()),
-            callables=[
-                atomic_basis_transform,
-                rotational_augmenter.apply_random_augmentations,
-                get_system_with_neighbor_lists_transform(requested_neighbor_lists),
-                get_remove_additive_transform(additive_models, train_targets),
-                get_remove_scale_transform(scaler),
-            ],
+            target_keys=target_keys,
+            callables=collate_callables_train,
+            batch_atom_bounds=batch_atom_bounds,
+        )
+        ase_db_collate_fn_train = AseDBCollateFn(
+            target_keys=target_keys,
+            callables=collate_callables_train,
             batch_atom_bounds=batch_atom_bounds,
         )
         collate_fn_val = CollateFn(
-            target_keys=list(train_targets.keys()),
-            callables=[  # no augmentation for validation
-                atomic_basis_transform,
-                get_system_with_neighbor_lists_transform(requested_neighbor_lists),
-                get_remove_additive_transform(additive_models, train_targets),
-                get_remove_scale_transform(scaler),
-            ],
+            target_keys=target_keys,
+            callables=collate_callables_val,
+            batch_atom_bounds=batch_atom_bounds,
+        )
+        ase_db_collate_fn_val = AseDBCollateFn(
+            target_keys=target_keys,
+            callables=collate_callables_val,
             batch_atom_bounds=batch_atom_bounds,
         )
 
-        # Create dataloader for the training datasets:
+        # Create dataloaders:
         if self.hypers["num_workers"] is None:
             num_workers = get_num_workers()
             logging.info(
@@ -277,90 +286,86 @@ class Trainer(TrainerInterface[TrainerHypers]):
             num_workers = self.hypers["num_workers"]
             validate_num_workers(num_workers)
 
-        # Samplers that need set_epoch() called each epoch (may be DistributedSampler
-        # or MaxAtomDistributedBatchSampler depending on which path is taken below).
         epoch_samplers: List[
             Union[DistributedSampler, MaxAtomDistributedBatchSampler]
         ] = []
 
-        train_dataloaders = []
-        for train_dataset, train_sampler in zip(
-            train_datasets, train_samplers, strict=True
-        ):
-            if max_atoms is not None:
-                batch_sampler = MaxAtomDistributedBatchSampler(
-                    dataset=train_dataset,
-                    max_atoms=max_atoms,
-                    min_atoms=self.hypers["min_atoms_per_batch"],
-                    num_replicas=world_size,
-                    rank=rank,
-                    shuffle=True,
-                    drop_last=True,
+        use_ase_db_train_collate = is_ase_db_dataset(train_dataset)
+        train_loader_dataset = (
+            AseDBRawDataset(train_dataset) if use_ase_db_train_collate else train_dataset
+        )
+        train_loader_collate_fn = (
+            ase_db_collate_fn_train if use_ase_db_train_collate else collate_fn_train
+        )
+        if max_atoms is not None:
+            batch_sampler = MaxAtomDistributedBatchSampler(
+                dataset=train_dataset,
+                max_atoms=max_atoms,
+                min_atoms=self.hypers["min_atoms_per_batch"],
+                num_replicas=world_size,
+                rank=rank,
+                shuffle=True,
+                drop_last=True,
+            )
+            epoch_samplers.append(batch_sampler)
+            train_dataloader = DataLoader(
+                dataset=train_loader_dataset,
+                batch_sampler=batch_sampler,
+                collate_fn=train_loader_collate_fn,
+                num_workers=num_workers,
+            )
+        else:
+            if len(train_dataset) < self.hypers["batch_size"]:
+                raise ValueError(
+                    f"A training dataset has fewer samples "
+                    f"({len(train_dataset)}) than the batch size "
+                    f"({self.hypers['batch_size']}). "
+                    "Please reduce the batch size."
                 )
-                epoch_samplers.append(batch_sampler)
-                train_dataloaders.append(
-                    DataLoader(
-                        dataset=train_dataset,
-                        batch_sampler=batch_sampler,
-                        collate_fn=collate_fn_train,
-                        num_workers=num_workers,
-                    )
-                )
-            else:
-                if len(train_dataset) < self.hypers["batch_size"]:
-                    raise ValueError(
-                        f"A training dataset has fewer samples "
-                        f"({len(train_dataset)}) than the batch size "
-                        f"({self.hypers['batch_size']}). "
-                        "Please reduce the batch size."
-                    )
-                if train_sampler is not None:
-                    epoch_samplers.append(train_sampler)
-                train_dataloaders.append(
-                    DataLoader(
-                        dataset=train_dataset,
-                        batch_size=self.hypers["batch_size"],
-                        sampler=train_sampler,
-                        shuffle=(train_sampler is None),
-                        drop_last=(train_sampler is None),
-                        collate_fn=collate_fn_train,
-                        num_workers=num_workers,
-                    )
-                )
-        train_dataloader = CombinedDataLoader(train_dataloaders, shuffle=True)
+            if train_sampler is not None:
+                epoch_samplers.append(train_sampler)
+            train_dataloader = DataLoader(
+                dataset=train_loader_dataset,
+                batch_size=self.hypers["batch_size"],
+                sampler=train_sampler,
+                shuffle=(train_sampler is None),
+                drop_last=(train_sampler is None),
+                collate_fn=train_loader_collate_fn,
+                num_workers=num_workers,
+            )
 
-        # Create dataloader for the validation datasets:
-        val_dataloaders = []
-        for val_dataset, val_sampler in zip(val_datasets, val_samplers, strict=True):
-            if max_atoms is not None:
-                val_batch_sampler = MaxAtomDistributedBatchSampler(
-                    dataset=val_dataset,
-                    max_atoms=max_atoms,
-                    num_replicas=world_size,
-                    rank=rank,
-                    shuffle=False,
-                )
-                val_dataloaders.append(
-                    DataLoader(
-                        dataset=val_dataset,
-                        batch_sampler=val_batch_sampler,
-                        collate_fn=collate_fn_val,
-                        num_workers=num_workers,
-                    )
-                )
-            else:
-                val_dataloaders.append(
-                    DataLoader(
-                        dataset=val_dataset,
-                        batch_size=self.hypers["batch_size"],
-                        sampler=val_sampler,
-                        shuffle=False,
-                        drop_last=False,
-                        collate_fn=collate_fn_val,
-                        num_workers=num_workers,
-                    )
-                )
-        val_dataloader = CombinedDataLoader(val_dataloaders, shuffle=False)
+        use_ase_db_val_collate = is_ase_db_dataset(val_dataset)
+        val_loader_dataset = (
+            AseDBRawDataset(val_dataset) if use_ase_db_val_collate else val_dataset
+        )
+        val_loader_collate_fn = (
+            ase_db_collate_fn_val if use_ase_db_val_collate else collate_fn_val
+        )
+        if max_atoms is not None:
+            val_batch_sampler = MaxAtomDistributedBatchSampler(
+                dataset=val_dataset,
+                max_atoms=max_atoms,
+                num_replicas=world_size,
+                rank=rank,
+                shuffle=False,
+                drop_last=False,
+            )
+            val_dataloader = DataLoader(
+                dataset=val_loader_dataset,
+                batch_sampler=val_batch_sampler,
+                collate_fn=val_loader_collate_fn,
+                num_workers=num_workers,
+            )
+        else:
+            val_dataloader = DataLoader(
+                dataset=val_loader_dataset,
+                batch_size=self.hypers["batch_size"],
+                sampler=val_sampler,
+                shuffle=False,
+                drop_last=False,
+                collate_fn=val_loader_collate_fn,
+                num_workers=num_workers,
+            )
 
         if is_distributed:
             model = DistributedDataParallel(model, device_ids=[device])
@@ -415,11 +420,135 @@ class Trainer(TrainerInterface[TrainerHypers]):
         # Log the initial learning rate:
         logging.info(f"Base learning rate: {self.hypers['learning_rate']}")
 
+        validation_interval = self.hypers.get("validation_interval", 100)
+        if validation_interval <= 0:
+            raise ValueError("validation_interval must be greater than zero")
+
+        validation_metric_logger: Optional[MetricLogger] = None
+
+        def run_validation(global_step: int) -> None:
+            if not is_main_process():
+                return
+            nonlocal validation_metric_logger
+
+            val_rmse_calculator = RMSEAccumulator(self.hypers["log_separate_blocks"])
+            if self.hypers["log_mae"]:
+                val_mae_calculator = MAEAccumulator(
+                    self.hypers["log_separate_blocks"]
+                )
+
+            val_loss = 0.0
+            was_training = model.training
+            model.eval()
+            with torch.set_grad_enabled(
+                any(target_info.gradients for target_info in train_targets.values())
+            ):
+                for batch in val_dataloader:
+                    if should_skip_batch(batch, is_distributed, device):
+                        continue
+
+                    systems, targets, extra_data = unpack_batch(batch)
+                    systems, targets, extra_data = batch_to(
+                        systems, targets, extra_data, dtype=dtype, device=device
+                    )
+                    predictions = evaluate_model(
+                        model,
+                        systems,
+                        {key: train_targets[key] for key in targets.keys()},
+                        is_training=False,
+                    )
+
+                    predictions = average_by_num_atoms(
+                        predictions, systems, per_structure_targets
+                    )
+                    targets = average_by_num_atoms(
+                        targets, systems, per_structure_targets
+                    )
+
+                    predictions = (model.module if is_distributed else model).scaler(
+                        systems,
+                        predictions,
+                        remove=False,
+                        use_per_target_scales=False,
+                        use_per_property_scales=True,
+                    )
+
+                    val_loss_batch = loss_fn(predictions, targets, extra_data)
+
+                    if is_distributed:
+                        torch.distributed.all_reduce(val_loss_batch)
+                    val_loss += val_loss_batch.item()
+
+                    scaled_predictions = (
+                        model.module if is_distributed else model
+                    ).scaler(
+                        systems,
+                        predictions,
+                        remove=False,
+                        use_per_target_scales=True,
+                        use_per_property_scales=False,
+                    )
+                    scaled_targets = (model.module if is_distributed else model).scaler(
+                        systems,
+                        targets,
+                        remove=False,
+                        use_per_target_scales=True,
+                        use_per_property_scales=False,
+                    )
+
+                    if self.hypers["log_separate_blocks"]:
+                        systems, scaled_targets, extra_data = (
+                            atomic_basis_reverse_transform(
+                                systems, scaled_targets, extra_data
+                            )
+                        )
+                        systems, scaled_predictions, _ = atomic_basis_reverse_transform(
+                            systems, scaled_predictions, {}
+                        )
+
+                    val_rmse_calculator.update(
+                        scaled_predictions, scaled_targets, extra_data
+                    )
+                    if self.hypers["log_mae"]:
+                        val_mae_calculator.update(
+                            scaled_predictions, scaled_targets, extra_data
+                        )
+
+            if was_training:
+                model.train()
+
+            finalized_val_info = val_rmse_calculator.finalize(
+                not_per_atom=["positions_gradients"] + per_structure_targets,
+                is_distributed=is_distributed,
+                device=device,
+            )
+            if self.hypers["log_mae"]:
+                finalized_val_info.update(
+                    val_mae_calculator.finalize(
+                        not_per_atom=["positions_gradients"] + per_structure_targets,
+                        is_distributed=is_distributed,
+                        device=device,
+                    )
+                )
+            finalized_val_info = {"loss": val_loss, **finalized_val_info}
+
+            if validation_metric_logger is None:
+                validation_metric_logger = MetricLogger(
+                    log_obj=ROOT_LOGGER,
+                    dataset_info=(model.module if is_distributed else model).dataset_info,
+                    initial_metrics=[finalized_val_info],
+                    names=["validation"],
+                )
+            validation_metric_logger.log(
+                metrics=[finalized_val_info],
+                epoch=global_step,
+                rank=rank,
+                learning_rate=optimizer.param_groups[0]["lr"],
+            )
+
         start_epoch = 0 if self.epoch is None else self.epoch + 1
 
         # Train the model:
-        if self.best_metric is None:
-            self.best_metric = float("inf")
         logging.info("Starting training")
         epoch = start_epoch
 
@@ -427,19 +556,17 @@ class Trainer(TrainerInterface[TrainerHypers]):
             for sampler in epoch_samplers:
                 sampler.set_epoch(epoch)
             train_rmse_calculator = RMSEAccumulator(self.hypers["log_separate_blocks"])
-            val_rmse_calculator = RMSEAccumulator(self.hypers["log_separate_blocks"])
             if self.hypers["log_mae"]:
                 train_mae_calculator = MAEAccumulator(
                     self.hypers["log_separate_blocks"]
                 )
-                val_mae_calculator = MAEAccumulator(self.hypers["log_separate_blocks"])
 
             train_loss = 0.0
             time_st = time.time() # jiahang: debug! temp time test, will remove later
             for batch_idx, batch in enumerate(train_dataloader):
                 # Skip None batches (those outside batch_atom_bounds)
 
-                if batch_idx % 100 == 0 and os.getenv("LOCAL_RANK", 0) == 0:
+                if batch_idx % 10 == 0 and is_main_process(): # jiahang: debug! log every 10 batches, will remove later
                     logging.info(
                         f"Epoch {epoch}: batch {batch_idx}/{len(train_dataloader)}"
                         f" ({time.time() - time_st:.2f}s)"
@@ -501,6 +628,20 @@ class Trainer(TrainerInterface[TrainerHypers]):
                     torch.distributed.all_reduce(train_loss_batch)
                 train_loss += train_loss_batch.item()
 
+                self.step += 1
+                if self.step % validation_interval == 0:
+                    run_validation(self.step)
+                    if is_distributed:
+                        torch.distributed.barrier()
+                    self.optimizer_state_dict = optimizer.state_dict()
+                    self.scheduler_state_dict = lr_scheduler.state_dict()
+                    self.epoch = epoch
+                    if rank == 0:
+                        self.save_checkpoint(
+                            (model.module if is_distributed else model),
+                            Path(checkpoint_dir) / f"model_{self.step}.ckpt",
+                        )
+
                 # Reapply scales and accumulate quantities for computing train metrics,
                 # but only if this is an epoch to log
                 if epoch == start_epoch or epoch % self.hypers["log_interval"] == 0:
@@ -559,159 +700,28 @@ class Trainer(TrainerInterface[TrainerHypers]):
                         )
                     )
 
-            with torch.set_grad_enabled(
-                any(target_info.gradients for target_info in train_targets.values())
-            ):  # keep gradients on if any of the targets require them
-                val_loss = 0.0
-                for batch in val_dataloader:
-                    # Skip None batches (those outside batch_atom_bounds)
-                    if should_skip_batch(batch, is_distributed, device):
-                        continue
-
-                    systems, targets, extra_data = unpack_batch(batch)
-                    systems, targets, extra_data = batch_to(
-                        systems, targets, extra_data, dtype=dtype, device=device
-                    )
-                    predictions = evaluate_model(
-                        model,
-                        systems,
-                        {key: train_targets[key] for key in targets.keys()},
-                        is_training=False,
-                    )
-
-                    # average by the number of atoms
-                    predictions = average_by_num_atoms(
-                        predictions, systems, per_structure_targets
-                    )
-                    targets = average_by_num_atoms(
-                        targets, systems, per_structure_targets
-                    )
-
-                    # Apply per-property scales to the predictions before loss
-                    # computation. The targets from the dataloader have only been scaled
-                    # per-target, and not per-property. This transformation only applies
-                    # to targets with per-property scales (i.e. multiple blocks or
-                    # multiple properties), and leaves the others unchanged.
-                    predictions = (model.module if is_distributed else model).scaler(
-                        systems,
-                        predictions,
-                        remove=False,
-                        use_per_target_scales=False,
-                        use_per_property_scales=True,
-                    )
-
-                    val_loss_batch = loss_fn(predictions, targets, extra_data)
-
-                    if is_distributed:
-                        # sum the loss over all processes
-                        torch.distributed.all_reduce(val_loss_batch)
-                    val_loss += val_loss_batch.item()
-
-                    # Reapply scales and accumulate quantities for computing val
-                    # metrics. This is done for every epoch as validation metrics are
-                    # needed for model selection
-                    scaled_predictions = (
-                        model.module if is_distributed else model
-                    ).scaler(
-                        systems,
-                        predictions,
-                        remove=False,
-                        use_per_target_scales=True,
-                        use_per_property_scales=False,
-                    )
-                    scaled_targets = (model.module if is_distributed else model).scaler(
-                        systems,
-                        targets,
-                        remove=False,
-                        use_per_target_scales=True,
-                        use_per_property_scales=False,
-                    )
-
-                    if self.hypers["log_separate_blocks"]:
-                        # if any atomic basis outputs are present and metrics are to be
-                        # reported per-block, reverse the transform (i.e. sparsify)
-                        # before calculating metrics
-                        systems, scaled_targets, extra_data = (
-                            atomic_basis_reverse_transform(
-                                systems, scaled_targets, extra_data
-                            )
-                        )
-                        systems, scaled_predictions, _ = atomic_basis_reverse_transform(
-                            systems, scaled_predictions, {}
-                        )
-
-                    val_rmse_calculator.update(
-                        scaled_predictions, scaled_targets, extra_data
-                    )
-                    if self.hypers["log_mae"]:
-                        val_mae_calculator.update(
-                            scaled_predictions, scaled_targets, extra_data
-                        )
-
-            # Compute val metrics:
-            finalized_val_info = val_rmse_calculator.finalize(
-                not_per_atom=["positions_gradients"] + per_structure_targets,
-                is_distributed=is_distributed,
-                device=device,
-            )
-            if self.hypers["log_mae"]:
-                finalized_val_info.update(
-                    val_mae_calculator.finalize(
-                        not_per_atom=["positions_gradients"] + per_structure_targets,
-                        is_distributed=is_distributed,
-                        device=device,
-                    )
-                )
-
             # Now we log the information:
             if epoch == start_epoch or epoch % self.hypers["log_interval"] == 0:
                 finalized_train_info = {
                     "loss": train_loss,
                     **finalized_train_info,
                 }
-            finalized_val_info = {
-                "loss": val_loss,
-                **finalized_val_info,
-            }
 
-            if epoch == start_epoch:
-                metric_logger = MetricLogger(
-                    log_obj=ROOT_LOGGER,
-                    dataset_info=(
-                        model.module if is_distributed else model
-                    ).dataset_info,
-                    initial_metrics=[finalized_train_info, finalized_val_info],
-                    names=["training", "validation"],
-                )
-            if epoch % self.hypers["log_interval"] == 0:
-                metric_logger.log(
-                    metrics=[finalized_train_info, finalized_val_info],
-                    epoch=epoch,
-                    rank=rank,
-                    learning_rate=optimizer.param_groups[0]["lr"],
-                )
-
-            val_metric = get_selected_metric(
-                finalized_val_info, self.hypers["best_model_metric"]
-            )
-            if val_metric < self.best_metric:
-                self.best_metric = val_metric
-                self.best_model_state_dict = copy.deepcopy(
-                    (model.module if is_distributed else model).state_dict()
-                )
-                self.best_epoch = epoch
-                self.best_optimizer_state_dict = copy.deepcopy(optimizer.state_dict())
-
-            if epoch % self.hypers["checkpoint_interval"] == 0:
-                if is_distributed:
-                    torch.distributed.barrier()
-                self.optimizer_state_dict = optimizer.state_dict()
-                self.scheduler_state_dict = lr_scheduler.state_dict()
-                self.epoch = epoch
-                if rank == 0:
-                    self.save_checkpoint(
-                        (model.module if is_distributed else model),
-                        Path(checkpoint_dir) / f"model_{epoch}.ckpt",
+                if epoch == start_epoch:
+                    metric_logger = MetricLogger(
+                        log_obj=ROOT_LOGGER,
+                        dataset_info=(
+                            model.module if is_distributed else model
+                        ).dataset_info,
+                        initial_metrics=[finalized_train_info],
+                        names=["training"],
+                    )
+                if epoch % self.hypers["log_interval"] == 0:
+                    metric_logger.log(
+                        metrics=[finalized_train_info],
+                        epoch=epoch,
+                        rank=rank,
+                        learning_rate=optimizer.param_groups[0]["lr"],
                     )
 
         # prepare for the checkpoint that will be saved outside the function
@@ -724,19 +734,14 @@ class Trainer(TrainerInterface[TrainerHypers]):
 
     def save_checkpoint(self, model: ModelInterface, path: Union[str, Path]) -> None:
         checkpoint = model.get_checkpoint()
-        if self.best_model_state_dict is not None:
-            self.best_model_state_dict["finetune_config"] = model.finetune_config
         checkpoint.update(
             {
                 "trainer_ckpt_version": self.__checkpoint_version__,
                 "train_hypers": self.hypers,
                 "epoch": self.epoch,
+                "step": self.step,
                 "optimizer_state_dict": self.optimizer_state_dict,
                 "scheduler_state_dict": self.scheduler_state_dict,
-                "best_epoch": self.best_epoch,
-                "best_metric": self.best_metric,
-                "best_model_state_dict": self.best_model_state_dict,
-                "best_optimizer_state_dict": self.best_optimizer_state_dict,
             }
         )
         torch.save(
@@ -756,13 +761,11 @@ class Trainer(TrainerInterface[TrainerHypers]):
         trainer.scheduler_state_dict = checkpoint["scheduler_state_dict"]
         if context == "restart":
             trainer.epoch = checkpoint["epoch"]
+            trainer.step = checkpoint.get("step", 0)
         else:
             assert context == "finetune"
             trainer.epoch = None  # interpreted as zero in the training loop
-        trainer.best_epoch = checkpoint["best_epoch"]
-        trainer.best_metric = checkpoint["best_metric"]
-        trainer.best_model_state_dict = checkpoint["best_model_state_dict"]
-        trainer.best_optimizer_state_dict = checkpoint["best_optimizer_state_dict"]
+            trainer.step = 0
 
         return trainer
 

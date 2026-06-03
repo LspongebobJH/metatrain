@@ -187,9 +187,9 @@ class TrainerHypers(TypedDict):
     weight_decay: Optional[float] = None
 
     log_interval: int = 1
-    """Interval to log metrics."""
-    checkpoint_interval: int = 100
-    """Interval to save checkpoints."""
+    """Interval to log training metrics, in epochs."""
+    validation_interval: int = 100
+    """Interval to evaluate validation metrics and save checkpoints, in optimizer steps."""
     atomic_baseline: FixedCompositionWeights = {}
     """The baselines for each target.
 
@@ -254,8 +254,6 @@ class TrainerHypers(TypedDict):
     """Log MAE alongside RMSE"""
     log_separate_blocks: bool = False
     """Log per-block error."""
-    best_model_metric: Literal["rmse_prod", "mae_prod", "loss"] = "mae_prod"
-    """Metric used to select best checkpoint (e.g., ``rmse_prod``)"""
     grad_clip_norm: float = 1.0
     """Maximum gradient norm value."""
     loss: str | dict[str, LossSpecification | str] = "mse"
