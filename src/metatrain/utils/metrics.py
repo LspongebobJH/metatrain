@@ -4,6 +4,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch.distributed
 from metatensor.torch import TensorMap
 
+from ase.units import GPa
+
 
 def _get_global_keys(keys: List[str]) -> List[str]:
     # Collect all keys across ranks, in case some ranks have seen different keys than
@@ -391,6 +393,10 @@ class MAEAccumulator:
             else:
                 out_key = f"{key} MAE (per atom)"
             finalized_info[out_key] = value[0] / value[1]
+
+            # jiahang: debug! we convert stress using GPa for fair comparisons
+            if "stress" in key:
+                finalized_info[out_key] /= GPa
 
         return finalized_info
 

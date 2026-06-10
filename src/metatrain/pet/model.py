@@ -464,6 +464,10 @@ class PET(ModelInterface[ModelHypers]):
 
         # the scaled_dot_product_attention function from torch cannot do
         # double backward, so we will use manual attention if needed
+
+        # jiahang: debug! TODO, scaled_dot_product_attention can do double backward, try to switch back to it, 
+        # since we need flash attention for speed up. this matters only for conservative training. for non
+        # conservative training, edge_vectors, relying on atom positions, requires no gradients, so use_manual_attention == False.
         use_manual_attention = edge_vectors.requires_grad and self.training
 
         with torch.profiler.record_function("PET::_calculate_features"):
@@ -1225,6 +1229,7 @@ class PET(ModelInterface[ModelHypers]):
         if context in {"restart", "finetune", "export"}:
             logging.info(f"Using latest model from epoch {checkpoint['epoch']}")
             model_state_dict = checkpoint["model_state_dict"]
+            model_state_dict = checkpoint.get("best_model_state_dict", model_state_dict) # jiahang: debug! this is to make sure old checkpoints using "best_model_state_dict" can still be loaded.
         else:
             raise ValueError("Unknown context tag for checkpoint loading!")
 

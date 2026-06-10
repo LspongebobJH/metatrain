@@ -45,11 +45,10 @@ def get_dataset(
                 "src": options["systems"]["read_from"]
             }
         )
-        target_info_dictionary = {
-            'energy': dataset.conf_energy,
-            'non_conservative_force': dataset.conf_forces,
-            'non_conservative_stress': dataset.conf_stress,
-        }
+        # ``target_info`` reflects the detected mode: in conservative mode it is an
+        # energy target carrying positions/strain gradients; in non-conservative mode
+        # it is the energy plus the requested ``non_conservative_*`` direct targets.
+        target_info_dictionary = dataset.target_info
         dataset[0]
         extra_data_info_dictionary = {}
 

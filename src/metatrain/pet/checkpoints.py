@@ -291,8 +291,9 @@ def model_update_v12_v13(checkpoint: dict) -> None:
 
 
 def model_update_v13_v14(checkpoint: dict) -> None:
-    checkpoint.pop("best_epoch", None)
-    checkpoint.pop("best_model_state_dict", None)
+    # checkpoint.pop("best_epoch", None)
+    # checkpoint.pop("best_model_state_dict", None)
+    pass # jiahang: debug! this may cause issues with old checkpoints, need to check carefully before removing these entries
 
 
 ###########################
@@ -464,9 +465,10 @@ def trainer_update_v12_v13(checkpoint: dict) -> None:
 
 def trainer_update_v13_v14(checkpoint: dict) -> None:
     checkpoint["step"] = checkpoint.get("step", 0)
-    checkpoint.pop("best_epoch", None)
-    checkpoint.pop("best_metric", None)
-    checkpoint.pop("best_model_state_dict", None)
-    checkpoint.pop("best_optimizer_state_dict", None)
-    checkpoint["train_hypers"].pop("best_model_metric", None)
-    checkpoint["train_hypers"].pop("checkpoint_interval", None)
+    # checkpoint.pop("best_epoch", None)
+    # checkpoint.pop("best_metric", None)
+    # checkpoint.pop("best_model_state_dict", None)
+    # checkpoint.pop("best_optimizer_state_dict", None)
+    # checkpoint["train_hypers"].pop("best_model_metric", None)
+    # checkpoint["train_hypers"].pop("checkpoint_interval", None)
+    # jiahang: debug! this may cause issues with old checkpoints, need to check carefully before removing these entries

@@ -264,6 +264,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
             target_keys=target_keys,
             callables=collate_callables_train,
             batch_atom_bounds=batch_atom_bounds,
+            conf_targets=getattr(train_dataset, "conf_targets", None),
         )
         collate_fn_val = CollateFn(
             target_keys=target_keys,
@@ -274,6 +275,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
             target_keys=target_keys,
             callables=collate_callables_val,
             batch_atom_bounds=batch_atom_bounds,
+            conf_targets=getattr(val_dataset, "conf_targets", None),
         )
 
         # Create dataloaders:
@@ -435,8 +437,6 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 )
 
             val_loss = 0.0
-            was_training = model.training
-            model.eval()
             with torch.set_grad_enabled(
                 any(target_info.gradients for target_info in train_targets.values())
             ):
@@ -510,9 +510,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
                         val_mae_calculator.update(
                             scaled_predictions, scaled_targets, extra_data
                         )
-
-            if was_training:
-                model.train()
+                    # break # jiahang: debug!
 
             finalized_val_info = val_rmse_calculator.finalize(
                 not_per_atom=["positions_gradients"] + per_structure_targets,
@@ -549,6 +547,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
         logging.info("Starting training")
         epoch = start_epoch
 
+        
         for epoch in range(start_epoch, self.hypers["num_epochs"]):
             for sampler in epoch_samplers:
                 sampler.set_epoch(epoch)
@@ -561,6 +560,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
             train_loss = 0.0
             time_st = time.time() # jiahang: debug! temp time test, will remove later
             for batch_idx, batch in enumerate(train_dataloader):
+                # break # jiahang: debug!
                 # Skip None batches (those outside batch_atom_bounds)
 
                 if batch_idx % 10 == 0 and is_main_process(): # jiahang: debug! log every 10 batches, will remove later
@@ -597,6 +597,8 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 # not per-property. This transformation only applies to targets with
                 # per-property scales (i.e. multiple blocks or multiple properties), and
                 # leaves the others unchanged.
+
+                # jiahang: note, this atom scaling has no effect at all.
                 predictions = (model.module if is_distributed else model).scaler(
                     systems,
                     predictions,
@@ -703,7 +705,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
                         rank=rank,
                         learning_rate=optimizer.param_groups[0]["lr"],
                     )
-
+                    # break # jiahang: debug!
             run_validation(epoch)
             if is_distributed:
                 torch.distributed.barrier()
@@ -756,7 +758,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
                         rank=rank,
                         learning_rate=optimizer.param_groups[0]["lr"],
                     )
-
+        
         # prepare for the checkpoint that will be saved outside the function
         self.epoch = epoch
         self.optimizer_state_dict = optimizer.state_dict()

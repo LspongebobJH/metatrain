@@ -226,7 +226,8 @@ class MetricLogger:
                     "_gradients"
                 ):
                     unit = self._get_units(target_name)
-                    value, unit = ev_to_mev(value, unit)
+                    # jiahang: debug! we don't need mev
+                    # value, unit = ev_to_mev(value, unit)
                     self.digits[f"{name}_{key}"] = _get_digits(value)
 
     def log(
@@ -291,7 +292,8 @@ class MetricLogger:
                     keys.append(" ".join(p for p in [name, external_name, metric] if p))
 
                     unit = self._get_units(target_name)
-                    value, unit = ev_to_mev(value, unit)
+                    # jiahang: debug! we don't need mev
+                    # value, unit = ev_to_mev(value, unit)
 
                     values.append(
                         f"{value:{self.digits[f'{name}_{key}'][0]}.{self.digits[f'{name}_{key}'][1]}f}"  # noqa: E501
