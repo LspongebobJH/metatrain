@@ -1,5 +1,6 @@
+from glob import glob
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 from metatensor.torch import TensorMap
 from omegaconf import DictConfig
@@ -8,6 +9,57 @@ from .dataset import Dataset, DiskDataset, MemmapDataset
 from .ase_db_datasets import AseDBDatasetCustomized as AseDBDataset
 from .readers import read_extra_data, read_systems, read_targets
 from .target_info import TargetInfo
+
+
+def _dir_has_aselmdb(path: Union[str, Path]) -> bool:
+    """Return ``True`` if ``path`` is a directory containing ``*.aselmdb`` files."""
+    path = Path(path)
+    return path.is_dir() and bool(glob(str(path / "*.aselmdb")))
+
+
+def _resolve_aselmdb_src(
+    read_from: object,
+) -> Optional[Union[str, List[str]]]:
+    """Resolve ``read_from`` to a fairchem ``src`` for an aselmdb dataset.
+
+    Three forms are supported:
+
+    * a single ``*.aselmdb`` file (returned verbatim);
+    * a directory holding ``*.aselmdb`` files (returned verbatim);
+    * a glob pattern (e.g. ``.../omat24/*/*``) expanding to one or more leaf
+      directories that each hold ``*.aselmdb`` files. The matching directories
+      are returned as a sorted list.
+
+    Passing the leaf *directories* (rather than the individual ``.aselmdb``
+    files) is deliberate: fairchem loads one ``metadata.npz`` per directory in
+    the same ``sorted`` order it uses to assign global sample indices, so the
+    per-structure ``natoms`` metadata stays aligned with the data. Globbing the
+    files directly would make fairchem reload a parent's ``metadata.npz`` once
+    per file and break that alignment.
+
+    :param read_from: The ``read_from`` value from the dataset config.
+    :return: The fairchem ``src`` (a path string or a list of directory paths),
+        or ``None`` if ``read_from`` is not an aselmdb source.
+    """
+    if not isinstance(read_from, str):
+        return None
+
+    # Single aselmdb file.
+    if read_from.endswith(".aselmdb"):
+        return read_from
+
+    # Single directory of aselmdb files.
+    if _dir_has_aselmdb(read_from):
+        return read_from
+
+    # Glob pattern -> collect leaf directories that hold aselmdb files.
+    if any(ch in read_from for ch in "*?["):
+        dirs = sorted(m for m in glob(read_from) if _dir_has_aselmdb(m))
+        if dirs:
+            return dirs
+
+    return None
+
 
 def get_dataset(
     options: DictConfig,
@@ -29,21 +81,22 @@ def get_dataset(
 
     extra_data_info_dictionary = {}
 
-    if options["systems"]["read_from"].endswith(".zip"):  # disk dataset
+    read_from = options["systems"]["read_from"]
+    aselmdb_src = _resolve_aselmdb_src(read_from)
+
+    if isinstance(read_from, str) and read_from.endswith(".zip"):  # disk dataset
         dataset = DiskDataset(
-            options["systems"]["read_from"],
+            read_from,
             fields=[*options["targets"], *options.get("extra_data", {})],
         )
         target_info_dictionary = dataset.get_target_info(options["targets"])
         extra_data_info_dictionary = dataset.get_target_info(
             options.get("extra_data", {}), is_extra_data=True
         )
-    elif options["systems"]["read_from"].endswith(".aselmdb"): # fairchem asedbdataset
+    elif aselmdb_src is not None:  # fairchem asedbdataset
         dataset = AseDBDataset(
-            conf_targets = options["targets"],
-            config = {
-                "src": options["systems"]["read_from"]
-            }
+            conf_targets=options["targets"],
+            config={"src": aselmdb_src},
         )
         # ``target_info`` reflects the detected mode: in conservative mode it is an
         # energy target carrying positions/strain gradients; in non-conservative mode
@@ -52,8 +105,8 @@ def get_dataset(
         dataset[0]
         extra_data_info_dictionary = {}
 
-    elif Path(options["systems"]["read_from"]).is_dir():  # memmap dataset
-        dataset = MemmapDataset(options["systems"]["read_from"], options["targets"])
+    elif Path(read_from).is_dir():  # memmap dataset
+        dataset = MemmapDataset(read_from, options["targets"])
         target_info_dictionary = dataset.get_target_info()
     else:
         systems = read_systems(

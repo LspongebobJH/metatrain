@@ -425,9 +425,18 @@ class Trainer(TrainerInterface[TrainerHypers]):
 
         validation_metric_logger: Optional[MetricLogger] = None
 
-        def run_validation(epoch: int) -> None:
+        def validate_and_checkpoint(
+            epoch: int, step: Optional[int] = None
+        ) -> Dict[str, float]:
+            """
+            Run validation and save checkpoint. These operations are always coupled.
+
+            :param epoch: Current epoch number
+            :param step: Current step within epoch (None for end-of-epoch)
+            :return: Dictionary of finalized validation metrics
+            """
             if not is_main_process():
-                return
+                return {}
             nonlocal validation_metric_logger
 
             val_rmse_calculator = RMSEAccumulator(self.hypers["log_separate_blocks"])
@@ -510,7 +519,6 @@ class Trainer(TrainerInterface[TrainerHypers]):
                         val_mae_calculator.update(
                             scaled_predictions, scaled_targets, extra_data
                         )
-                    # break # jiahang: debug!
 
             finalized_val_info = val_rmse_calculator.finalize(
                 not_per_atom=["positions_gradients"] + per_structure_targets,
@@ -525,8 +533,13 @@ class Trainer(TrainerInterface[TrainerHypers]):
                         device=device,
                     )
                 )
-            finalized_val_info = {"loss": val_loss, **finalized_val_info}
 
+            finalized_val_info = {
+                "loss": val_loss,
+                **finalized_val_info,
+            }
+
+            # Log validation metrics
             if validation_metric_logger is None:
                 validation_metric_logger = MetricLogger(
                     log_obj=ROOT_LOGGER,
@@ -541,13 +554,35 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 learning_rate=optimizer.param_groups[0]["lr"],
             )
 
+            # Save checkpoint (always coupled with validation)
+            if is_distributed:
+                torch.distributed.barrier()
+            self.optimizer_state_dict = optimizer.state_dict()
+            self.scheduler_state_dict = lr_scheduler.state_dict()
+            self.epoch = epoch
+
+            if rank == 0:
+                # Determine checkpoint name based on whether this is mid-epoch or end-of-epoch
+                if step is not None:
+                    checkpoint_name = f"model_{epoch}_{step}.ckpt"
+                else:
+                    checkpoint_name = f"model_{epoch}.ckpt"
+
+                self.save_checkpoint(
+                    (model.module if is_distributed else model),
+                    Path(checkpoint_dir) / checkpoint_name,
+                )
+
+            return finalized_val_info
+
         start_epoch = 0 if self.epoch is None else self.epoch + 1
 
         # Train the model:
         logging.info("Starting training")
         epoch = start_epoch
 
-        
+        validation_interval = self.hypers.get("validation_interval", None)
+
         for epoch in range(start_epoch, self.hypers["num_epochs"]):
             for sampler in epoch_samplers:
                 sampler.set_epoch(epoch)
@@ -706,17 +741,17 @@ class Trainer(TrainerInterface[TrainerHypers]):
                         learning_rate=optimizer.param_groups[0]["lr"],
                     )
                     # break # jiahang: debug!
-            run_validation(epoch)
-            if is_distributed:
-                torch.distributed.barrier()
-            self.optimizer_state_dict = optimizer.state_dict()
-            self.scheduler_state_dict = lr_scheduler.state_dict()
-            self.epoch = epoch
-            if rank == 0:
-                self.save_checkpoint(
-                    (model.module if is_distributed else model),
-                    Path(checkpoint_dir) / f"model_{epoch}.ckpt",
-                )
+
+                # Step-wise validation and checkpointing
+                if validation_interval is not None and self.step % validation_interval == 0:
+                    logging.info(
+                        f"Running validation at epoch {epoch}, step {self.step}"
+                    )
+                    validate_and_checkpoint(epoch, self.step)
+
+            # End-of-epoch validation and checkpointing (ALWAYS at the end of each epoch)
+            logging.info(f"Running end-of-epoch validation at epoch {epoch}")
+            validate_and_checkpoint(epoch, None)
             
             # Compute train metrics if they are to be logged this epoch:
             if epoch == start_epoch or epoch % self.hypers["log_interval"] == 0:

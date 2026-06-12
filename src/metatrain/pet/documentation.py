@@ -189,6 +189,14 @@ class TrainerHypers(TypedDict):
 
     log_interval: int = 1
     """Interval to log training metrics, in epochs."""
+
+    validation_interval: Optional[int] = None
+    """Interval (in steps) to run validation and save checkpoints within an epoch.
+    If ``None`` (default), validation and checkpointing only happen at the end of each epoch.
+    When set to an integer N, validation and checkpointing occur every N steps within each epoch,
+    in addition to the end-of-epoch checkpoint. Mid-epoch checkpoints are named
+    ``model_{epoch}_{step}.ckpt``, while end-of-epoch checkpoints are named ``model_{epoch}.ckpt``."""
+
     atomic_baseline: FixedCompositionWeights = {}
     """The baselines for each target.
 
