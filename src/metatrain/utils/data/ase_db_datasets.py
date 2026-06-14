@@ -24,7 +24,7 @@ STRESS_COMPONENTS = [
     Labels(["xyz_2"], torch.arange(3).reshape(-1, 1)),
 ]
 ENERGY_PROPERTIES = Labels("energy", torch.tensor([[0]]))
-FORCE_PROPERTIES = Labels("non_conservative_force", torch.tensor([[0]]))
+FORCE_PROPERTIES = Labels("non_conservative_forces", torch.tensor([[0]]))
 STRESS_PROPERTIES = Labels("non_conservative_stress", torch.tensor([[0]]))
 RawAseDBSample = namedtuple("RawAseDBSample", ["index", "atoms"])
 
@@ -36,7 +36,7 @@ def is_ase_db_dataset(dataset: TorchDataset) -> bool:
 def is_non_conservative(target_keys: Sequence[str]) -> bool:
     """Decide the mode from the requested target keys.
 
-    If ``non_conservative_force`` or ``non_conservative_stress`` is requested the
+    If ``non_conservative_forces`` or ``non_conservative_stress`` is requested the
     dataset is read in non-conservative (direct prediction) mode. Otherwise the
     forces/stress are read as energy gradients (conservative mode).
 
@@ -44,7 +44,7 @@ def is_non_conservative(target_keys: Sequence[str]) -> bool:
     :return: ``True`` for non-conservative mode, ``False`` for conservative mode.
     """
     return any(
-        key in ("non_conservative_force", "non_conservative_stress")
+        key in ("non_conservative_forces", "non_conservative_stress")
         for key in target_keys
     )
 
@@ -165,7 +165,7 @@ def build_energy_tensormap(
 def build_non_conservative_force_tensormap(
     indices: List[int], atoms_list: List
 ) -> TensorMap:
-    """Build the ``non_conservative_force`` direct target (raw ``+F``)."""
+    """Build the ``non_conservative_forces`` direct target (raw ``+F``)."""
     force_arrays = [atoms.calc.results["forces"] for atoms in atoms_list]
     values = torch.tensor(
         np.concatenate(force_arrays, axis=0), dtype=torch.float64
@@ -253,8 +253,8 @@ def build_target_tensormaps(
             want_virial=want_virial,
         )
     }
-    if "non_conservative_force" in target_keys:
-        data["non_conservative_force"] = build_non_conservative_force_tensormap(
+    if "non_conservative_forces" in target_keys:
+        data["non_conservative_forces"] = build_non_conservative_force_tensormap(
             indices, atoms_list
         )
     if "non_conservative_stress" in target_keys:
@@ -387,9 +387,9 @@ class AseDBDatasetCustomized(AseDBDataset):
             target_info = {
                 "energy": get_energy_target_info("energy", conf_energy),
             }
-            if "non_conservative_force" in conf_targets:
-                target_info["non_conservative_force"] = get_generic_target_info(
-                    "non_conservative_force", conf_targets["non_conservative_force"]
+            if "non_conservative_forces" in conf_targets:
+                target_info["non_conservative_forces"] = get_generic_target_info(
+                    "non_conservative_forces", conf_targets["non_conservative_forces"]
                 )
             if "non_conservative_stress" in conf_targets:
                 target_info["non_conservative_stress"] = get_generic_target_info(

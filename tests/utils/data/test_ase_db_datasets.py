@@ -18,7 +18,7 @@ from metatrain.utils.data.ase_db_datasets import (  # noqa: E402
 )
 
 
-TARGET_KEYS = ["energy", "non_conservative_force", "non_conservative_stress"]
+TARGET_KEYS = ["energy", "non_conservative_forces", "non_conservative_stress"]
 
 
 def _make_atoms(n_atoms, energy, force_offset, stress_scale):
