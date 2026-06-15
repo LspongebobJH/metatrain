@@ -33,34 +33,23 @@ def is_ase_db_dataset(dataset: TorchDataset) -> bool:
     return isinstance(dataset, AseDBDatasetCustomized)
 
 
-def is_non_conservative(target_keys: Sequence[str]) -> bool:
-    """Decide the mode from the requested target keys.
-
-    If ``non_conservative_forces`` or ``non_conservative_stress`` is requested the
-    dataset is read in non-conservative (direct prediction) mode. Otherwise the
-    forces/stress are read as energy gradients (conservative mode).
-
-    :param target_keys: The names of the requested targets.
-    :return: ``True`` for non-conservative mode, ``False`` for conservative mode.
-    """
-    return any(
-        key in ("non_conservative_forces", "non_conservative_stress")
-        for key in target_keys
-    )
-
-
 # --------------------------------------------------------------------------- #
 # TensorMap builders shared by ``AseDBDatasetCustomized.__getitem__`` (single  #
 # sample) and ``AseDBCollateFn`` (batched). Both call the same code so the     #
 # conventions (signs, units, sample labels) are guaranteed to match.           #
 #                                                                              #
-# Conservative mode mirrors the canonical readers ``read_energy`` /            #
-# ``_read_forces_ase`` / ``_read_virial_stress_ase``:                          #
+# Conservative gradients and non-conservative direct targets are independent   #
+# and may be produced together for the same sample:                            #
+#                                                                              #
+# Conservative gradients (attached when ``energy.forces`` / ``energy.stress``  #
+# / ``energy.virial`` flags are set) mirror the canonical readers              #
+# ``read_energy`` / ``_read_forces_ase`` / ``_read_virial_stress_ase``:        #
 #   * forces are stored as positions gradients of the energy, i.e. ``-F``      #
 #   * stress is stored as a strain gradient scaled by the cell volume          #
 #     (``stress * volume``); a virial is stored as ``-virial``                 #
-# Non-conservative mode mirrors ``read_generic``: forces and stress are read   #
-# verbatim as independent direct targets (raw ``+F`` and raw stress).          #
+# Non-conservative direct targets (built when the ``non_conservative_*``       #
+# target sections are requested) mirror ``read_generic``: forces and stress    #
+# are read verbatim as independent direct targets (raw ``+F`` and raw stress). #
 # --------------------------------------------------------------------------- #
 
 
@@ -137,12 +126,17 @@ def _strain_gradient_block(
 def build_energy_tensormap(
     indices: List[int],
     atoms_list: List,
-    conservative: bool,
     want_forces: bool,
     want_stress: bool,
     want_virial: bool,
 ) -> TensorMap:
-    """Build the ``energy`` TensorMap, optionally with gradient blocks."""
+    """Build the ``energy`` TensorMap, optionally with gradient blocks.
+
+    Gradient blocks (conservative forces/stress/virial) are attached purely based
+    on the ``energy.forces`` / ``energy.stress`` / ``energy.virial`` config flags.
+    This is independent of whether ``non_conservative_*`` direct targets are also
+    requested, so conservative and non-conservative targets can coexist.
+    """
     values = _energy_values(atoms_list)
     samples = Labels(["system"], torch.tensor(indices).reshape(-1, 1))
     block = TensorBlock(
@@ -151,14 +145,13 @@ def build_energy_tensormap(
         components=[],
         properties=ENERGY_PROPERTIES,
     )
-    if conservative:
-        if want_forces:
-            block.add_gradient("positions", _positions_gradient_block(atoms_list))
-        if want_stress or want_virial:
-            block.add_gradient(
-                "strain",
-                _strain_gradient_block(indices, atoms_list, is_virial=want_virial),
-            )
+    if want_forces:
+        block.add_gradient("positions", _positions_gradient_block(atoms_list))
+    if want_stress or want_virial:
+        block.add_gradient(
+            "strain",
+            _strain_gradient_block(indices, atoms_list, is_virial=want_virial),
+        )
     return TensorMap(keys=KEYS, blocks=[block])
 
 
@@ -237,17 +230,20 @@ def build_target_tensormaps(
     :param indices: Dataset indices of the structures.
     :param atoms_list: The corresponding ASE ``Atoms`` objects.
     :param target_keys: The names of the targets to build.
-    :param want_forces: Whether to attach a positions gradient in conservative mode.
-    :param want_stress: Whether to attach a stress strain gradient in conservative mode.
-    :param want_virial: Whether to attach a virial strain gradient in conservative mode.
+    :param want_forces: Whether to attach a positions gradient to the energy.
+    :param want_stress: Whether to attach a stress strain gradient to the energy.
+    :param want_virial: Whether to attach a virial strain gradient to the energy.
     :return: A mapping from target name to its TensorMap.
+
+    Conservative gradients (driven by ``want_forces`` / ``want_stress`` /
+    ``want_virial``) and non-conservative direct targets (driven by the presence
+    of ``non_conservative_*`` entries in ``target_keys``) are independent: both may
+    be produced for the same sample so the two training paradigms can run together.
     """
-    non_conservative = is_non_conservative(target_keys)
     data: Dict[str, TensorMap] = {
         "energy": build_energy_tensormap(
             indices,
             atoms_list,
-            conservative=not non_conservative,
             want_forces=want_forces,
             want_stress=want_stress,
             want_virial=want_virial,
@@ -376,34 +372,32 @@ class AseDBDatasetCustomized(AseDBDataset):
         self.conf_targets = conf_targets
         conf_energy = conf_targets["energy"]
 
-        self.non_conservative = is_non_conservative(list(conf_targets.keys()))
         flags = _gradient_flags(conf_targets)
         self.want_forces = flags["want_forces"]
         self.want_stress = flags["want_stress"]
         self.want_virial = flags["want_virial"]
 
-        # Build the target metadata for the active mode.
-        if self.non_conservative:
-            target_info = {
-                "energy": get_energy_target_info("energy", conf_energy),
-            }
-            if "non_conservative_forces" in conf_targets:
-                target_info["non_conservative_forces"] = get_generic_target_info(
-                    "non_conservative_forces", conf_targets["non_conservative_forces"]
-                )
-            if "non_conservative_stress" in conf_targets:
-                target_info["non_conservative_stress"] = get_generic_target_info(
-                    "non_conservative_stress", conf_targets["non_conservative_stress"]
-                )
-        else:
-            target_info = {
-                "energy": get_energy_target_info(
-                    "energy",
-                    conf_energy,
-                    add_position_gradients=self.want_forces,
-                    add_strain_gradients=self.want_stress or self.want_virial,
-                ),
-            }
+        # Conservative gradients and non-conservative direct targets are independent
+        # and may be requested together. The energy target carries positions/strain
+        # gradient blocks whenever the corresponding ``energy.forces`` / ``energy.stress``
+        # / ``energy.virial`` flags are set, regardless of whether ``non_conservative_*``
+        # direct targets are also present.
+        target_info = {
+            "energy": get_energy_target_info(
+                "energy",
+                conf_energy,
+                add_position_gradients=self.want_forces,
+                add_strain_gradients=self.want_stress or self.want_virial,
+            ),
+        }
+        if "non_conservative_forces" in conf_targets:
+            target_info["non_conservative_forces"] = get_generic_target_info(
+                "non_conservative_forces", conf_targets["non_conservative_forces"]
+            )
+        if "non_conservative_stress" in conf_targets:
+            target_info["non_conservative_stress"] = get_generic_target_info(
+                "non_conservative_stress", conf_targets["non_conservative_stress"]
+            )
 
         self.target_info = target_info
         self.target_keys = list(target_info.keys())
@@ -429,12 +423,13 @@ class AseDBDatasetCustomized(AseDBDataset):
 
     def __getitem__(self, idx: int):
         """Return the sample at index ``idx`` as a namedtuple containing the
-        structure and the target properties for the active mode.
+        structure and the target properties.
 
         :param idx: The sample index.
         :return: A namedtuple with a ``system`` field and one field per active
-            target (``energy`` and, in non-conservative mode, the requested
-            ``non_conservative_*`` direct targets).
+            target. ``energy`` always carries the gradient blocks requested via the
+            ``energy.forces`` / ``energy.stress`` / ``energy.virial`` flags, and the
+            requested ``non_conservative_*`` direct targets are included alongside it.
         """
         # Handle slicing
         if isinstance(idx, slice):

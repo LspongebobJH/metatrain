@@ -38,20 +38,20 @@ def test_validation_interval_logic():
     """Test when validation should trigger."""
     print("=== Validation Interval Logic Tests ===\n")
 
-    # Scenario 1: No step-wise validation (validation_interval = None)
+    # Scenario 1: No step-wise validation (checkpoint_interval = None)
     # BUT validation/checkpoint ALWAYS happens at end of each epoch
-    validation_interval = None
+    checkpoint_interval = None
     num_epochs = 5
     steps_per_epoch = 500
 
-    print(f"Scenario 1: validation_interval=None")
+    print(f"Scenario 1: checkpoint_interval=None")
     print(f"Expected: Validation at END OF EACH EPOCH (1, 2, 3, 4, 5)")
 
     validation_points = []
     for epoch in range(1, num_epochs + 1):
         # Step-wise validation check
         for step in range(1, steps_per_epoch + 1):
-            if validation_interval is not None and step % validation_interval == 0:
+            if checkpoint_interval is not None and step % checkpoint_interval == 0:
                 validation_points.append(f"epoch_{epoch}_step_{step}")
 
         # End-of-epoch validation check (ALWAYS happens)
@@ -62,18 +62,18 @@ def test_validation_interval_logic():
     print("✓ Scenario 1 passed\n")
 
     # Scenario 2: Both step-wise and end-of-epoch validation
-    validation_interval = 100
+    checkpoint_interval = 100
     num_epochs = 3
     steps_per_epoch = 250
 
-    print(f"Scenario 2: validation_interval={validation_interval}")
+    print(f"Scenario 2: checkpoint_interval={checkpoint_interval}")
     print(f"Expected: Validation at steps 100, 200 in each epoch, PLUS end of each epoch")
 
     validation_points = []
     for epoch in range(1, num_epochs + 1):
         # Step-wise validation check
         for step in range(1, steps_per_epoch + 1):
-            if validation_interval is not None and step % validation_interval == 0:
+            if checkpoint_interval is not None and step % checkpoint_interval == 0:
                 validation_points.append(f"epoch_{epoch}_step_{step}")
 
         # End-of-epoch validation check (ALWAYS happens)
@@ -101,9 +101,9 @@ def test_checkpoint_intervals():
     print("=== Checkpoint Interval Tests ===\n")
 
     # Configuration 1: Only end-of-epoch (default)
-    print("Config 1: validation_interval=None")
+    print("Config 1: checkpoint_interval=None")
     print("Expected: One checkpoint at end of each epoch")
-    validation_interval = None
+    checkpoint_interval = None
     num_epochs = 5
 
     checkpoints = []
@@ -117,8 +117,8 @@ def test_checkpoint_intervals():
     print("✓ Config 1 passed\n")
 
     # Configuration 2: Both step-wise and end-of-epoch
-    print("Config 2: validation_interval=50")
-    validation_interval = 50
+    print("Config 2: checkpoint_interval=50")
+    checkpoint_interval = 50
     num_epochs = 2
     steps_per_epoch = 150
 
@@ -126,7 +126,7 @@ def test_checkpoint_intervals():
     for epoch in range(1, num_epochs + 1):
         # Step-wise checkpoints
         for step in range(1, steps_per_epoch + 1):
-            if validation_interval is not None and step % validation_interval == 0:
+            if checkpoint_interval is not None and step % checkpoint_interval == 0:
                 checkpoints.append(f"model_{epoch}_{step}.ckpt")
 
         # End-of-epoch checkpoint (ALWAYS happens)

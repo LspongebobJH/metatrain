@@ -426,7 +426,9 @@ class Trainer(TrainerInterface[TrainerHypers]):
         validation_metric_logger: Optional[MetricLogger] = None
 
         def validate_and_checkpoint(
-            epoch: int, step: Optional[int] = None
+            epoch: int, 
+            step: Optional[int] = None,
+            use_validation: bool = True
         ) -> Dict[str, float]:
             """
             Run validation and save checkpoint. These operations are always coupled.
@@ -437,123 +439,131 @@ class Trainer(TrainerInterface[TrainerHypers]):
             """
             if not is_main_process():
                 return {}
+            
+            """
+            validation
+            """
             nonlocal validation_metric_logger
 
-            val_rmse_calculator = RMSEAccumulator(self.hypers["log_separate_blocks"])
-            if self.hypers["log_mae"]:
-                val_mae_calculator = MAEAccumulator(
-                    self.hypers["log_separate_blocks"]
-                )
-
-            val_loss = 0.0
-            with torch.set_grad_enabled(
-                any(target_info.gradients for target_info in train_targets.values())
-            ):
-                for batch in tqdm(val_dataloader):
-                    if should_skip_batch(batch, is_distributed, device):
-                        continue
-
-                    systems, targets, extra_data = unpack_batch(batch)
-                    systems, targets, extra_data = batch_to(
-                        systems, targets, extra_data, dtype=dtype, device=device
-                    )
-                    predictions = evaluate_model(
-                        model,
-                        systems,
-                        {key: train_targets[key] for key in targets.keys()},
-                        is_training=False,
+            if use_validation:
+                val_rmse_calculator = RMSEAccumulator(self.hypers["log_separate_blocks"])
+                if self.hypers["log_mae"]:
+                    val_mae_calculator = MAEAccumulator(
+                        self.hypers["log_separate_blocks"]
                     )
 
-                    predictions = average_by_num_atoms(
-                        predictions, systems, per_structure_targets
-                    )
-                    targets = average_by_num_atoms(
-                        targets, systems, per_structure_targets
-                    )
+                val_loss = 0.0
+                with torch.set_grad_enabled(
+                    any(target_info.gradients for target_info in train_targets.values())
+                ):
+                    for batch in tqdm(val_dataloader):
+                        if should_skip_batch(batch, is_distributed, device):
+                            continue
 
-                    predictions = (model.module if is_distributed else model).scaler(
-                        systems,
-                        predictions,
-                        remove=False,
-                        use_per_target_scales=False,
-                        use_per_property_scales=True,
-                    )
+                        systems, targets, extra_data = unpack_batch(batch)
+                        systems, targets, extra_data = batch_to(
+                            systems, targets, extra_data, dtype=dtype, device=device
+                        )
+                        predictions = evaluate_model(
+                            model,
+                            systems,
+                            {key: train_targets[key] for key in targets.keys()},
+                            is_training=False,
+                        )
 
-                    val_loss_batch = loss_fn(predictions, targets, extra_data)
+                        predictions = average_by_num_atoms(
+                            predictions, systems, per_structure_targets
+                        )
+                        targets = average_by_num_atoms(
+                            targets, systems, per_structure_targets
+                        )
 
-                    if is_distributed:
-                        torch.distributed.all_reduce(val_loss_batch)
-                    val_loss += val_loss_batch.item()
+                        predictions = (model.module if is_distributed else model).scaler(
+                            systems,
+                            predictions,
+                            remove=False,
+                            use_per_target_scales=False,
+                            use_per_property_scales=True,
+                        )
 
-                    scaled_predictions = (
-                        model.module if is_distributed else model
-                    ).scaler(
-                        systems,
-                        predictions,
-                        remove=False,
-                        use_per_target_scales=True,
-                        use_per_property_scales=False,
-                    )
-                    scaled_targets = (model.module if is_distributed else model).scaler(
-                        systems,
-                        targets,
-                        remove=False,
-                        use_per_target_scales=True,
-                        use_per_property_scales=False,
-                    )
+                        val_loss_batch = loss_fn(predictions, targets, extra_data)
 
-                    if self.hypers["log_separate_blocks"]:
-                        systems, scaled_targets, extra_data = (
-                            atomic_basis_reverse_transform(
-                                systems, scaled_targets, extra_data
+                        if is_distributed:
+                            torch.distributed.all_reduce(val_loss_batch)
+                        val_loss += val_loss_batch.item()
+
+                        scaled_predictions = (
+                            model.module if is_distributed else model
+                        ).scaler(
+                            systems,
+                            predictions,
+                            remove=False,
+                            use_per_target_scales=True,
+                            use_per_property_scales=False,
+                        )
+                        scaled_targets = (model.module if is_distributed else model).scaler(
+                            systems,
+                            targets,
+                            remove=False,
+                            use_per_target_scales=True,
+                            use_per_property_scales=False,
+                        )
+
+                        if self.hypers["log_separate_blocks"]:
+                            systems, scaled_targets, extra_data = (
+                                atomic_basis_reverse_transform(
+                                    systems, scaled_targets, extra_data
+                                )
                             )
-                        )
-                        systems, scaled_predictions, _ = atomic_basis_reverse_transform(
-                            systems, scaled_predictions, {}
-                        )
+                            systems, scaled_predictions, _ = atomic_basis_reverse_transform(
+                                systems, scaled_predictions, {}
+                            )
 
-                    val_rmse_calculator.update(
-                        scaled_predictions, scaled_targets, extra_data
-                    )
-                    if self.hypers["log_mae"]:
-                        val_mae_calculator.update(
+                        val_rmse_calculator.update(
                             scaled_predictions, scaled_targets, extra_data
                         )
+                        if self.hypers["log_mae"]:
+                            val_mae_calculator.update(
+                                scaled_predictions, scaled_targets, extra_data
+                            )
 
-            finalized_val_info = val_rmse_calculator.finalize(
-                not_per_atom=["positions_gradients"] + per_structure_targets,
-                is_distributed=is_distributed,
-                device=device,
-            )
-            if self.hypers["log_mae"]:
-                finalized_val_info.update(
-                    val_mae_calculator.finalize(
-                        not_per_atom=["positions_gradients"] + per_structure_targets,
-                        is_distributed=is_distributed,
-                        device=device,
+                finalized_val_info = val_rmse_calculator.finalize(
+                    not_per_atom=["positions_gradients"] + per_structure_targets,
+                    is_distributed=is_distributed,
+                    device=device,
+                )
+                if self.hypers["log_mae"]:
+                    finalized_val_info.update(
+                        val_mae_calculator.finalize(
+                            not_per_atom=["positions_gradients"] + per_structure_targets,
+                            is_distributed=is_distributed,
+                            device=device,
+                        )
                     )
+
+                finalized_val_info = {
+                    "loss": val_loss,
+                    **finalized_val_info,
+                }
+
+                # Log validation metrics
+                if validation_metric_logger is None:
+                    validation_metric_logger = MetricLogger(
+                        log_obj=ROOT_LOGGER,
+                        dataset_info=(model.module if is_distributed else model).dataset_info,
+                        initial_metrics=[finalized_val_info],
+                        names=["validation"],
+                    )
+                validation_metric_logger.log(
+                    metrics=[finalized_val_info],
+                    epoch=epoch,
+                    rank=rank,
+                    learning_rate=optimizer.param_groups[0]["lr"],
                 )
 
-            finalized_val_info = {
-                "loss": val_loss,
-                **finalized_val_info,
-            }
-
-            # Log validation metrics
-            if validation_metric_logger is None:
-                validation_metric_logger = MetricLogger(
-                    log_obj=ROOT_LOGGER,
-                    dataset_info=(model.module if is_distributed else model).dataset_info,
-                    initial_metrics=[finalized_val_info],
-                    names=["validation"],
-                )
-            validation_metric_logger.log(
-                metrics=[finalized_val_info],
-                epoch=epoch,
-                rank=rank,
-                learning_rate=optimizer.param_groups[0]["lr"],
-            )
-
+            """
+            Checkpoint
+            """
             # Save checkpoint (always coupled with validation)
             if is_distributed:
                 torch.distributed.barrier()
@@ -573,15 +583,14 @@ class Trainer(TrainerInterface[TrainerHypers]):
                     Path(checkpoint_dir) / checkpoint_name,
                 )
 
-            return finalized_val_info
-
         start_epoch = 0 if self.epoch is None else self.epoch + 1
 
         # Train the model:
         logging.info("Starting training")
         epoch = start_epoch
 
-        validation_interval = self.hypers.get("validation_interval", None)
+        checkpoint_interval = self.hypers.get("checkpoint_interval", None)
+        use_validation = self.hypers.get("use_validation", True)
 
         for epoch in range(start_epoch, self.hypers["num_epochs"]):
             for sampler in epoch_samplers:
@@ -740,18 +749,31 @@ class Trainer(TrainerInterface[TrainerHypers]):
                         rank=rank,
                         learning_rate=optimizer.param_groups[0]["lr"],
                     )
-                    # break # jiahang: debug!
 
                 # Step-wise validation and checkpointing
-                if validation_interval is not None and self.step % validation_interval == 0:
+                if checkpoint_interval is not None and self.step % checkpoint_interval == 0:
                     logging.info(
-                        f"Running validation at epoch {epoch}, step {self.step}"
+                        f"Running validation at epoch {epoch}, step {self.step}" +
+                        (f" w/ " if use_validation else " w/o ") +
+                        "validation"
                     )
-                    validate_and_checkpoint(epoch, self.step)
+                    validate_and_checkpoint(
+                        epoch, 
+                        self.step,
+                        use_validation
+                    )
 
             # End-of-epoch validation and checkpointing (ALWAYS at the end of each epoch)
-            logging.info(f"Running end-of-epoch validation at epoch {epoch}")
-            validate_and_checkpoint(epoch, None)
+            logging.info(
+                f"Running end-of-epoch validation at epoch {epoch}" +
+                (f" w/ " if use_validation else " w/o ") +
+                "validation"
+            )
+            validate_and_checkpoint(
+                epoch, 
+                None,
+                use_validation
+            )
             
             # Compute train metrics if they are to be logged this epoch:
             if epoch == start_epoch or epoch % self.hypers["log_interval"] == 0:
