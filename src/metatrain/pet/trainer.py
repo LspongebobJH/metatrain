@@ -613,7 +613,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 # break # jiahang: debug!
                 # Skip None batches (those outside batch_atom_bounds)
 
-                if batch_idx % 10 == 0 and is_main_process(): # jiahang: debug! log every 10 batches, will remove later
+                if batch_idx % 100 == 0 and is_main_process(): # jiahang: debug! log every 10 batches, will remove later
                     logging.info(
                         f"Epoch {epoch}: batch {batch_idx}/{len(train_dataloader)}"
                         f" ({time.time() - time_st:.2f}s)"
@@ -680,7 +680,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
 
                 self.step += 1
                 # Reapply scales and accumulate quantities for computing train metrics,
-                if self.step % 10 == 0 and is_main_process():
+                if self.step % 100 == 0 and is_main_process():
                     scaled_predictions = (
                         model.module if is_distributed else model
                     ).scaler(
