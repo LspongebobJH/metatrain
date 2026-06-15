@@ -437,9 +437,12 @@ class Trainer(TrainerInterface[TrainerHypers]):
             :param step: Current step within epoch (None for end-of-epoch)
             :return: Dictionary of finalized validation metrics
             """
-            if not is_main_process():
-                return {}
-            
+            # NOTE: this function must run on *all* ranks. The validation loop and
+            # the checkpoint barrier below contain collective operations
+            # (all_reduce / all_gather / barrier) that every rank has to enter
+            # together, otherwise NCCL deadlocks. Only the actual logging and the
+            # file write are restricted to rank 0 (further below).
+
             """
             validation
             """
@@ -564,9 +567,9 @@ class Trainer(TrainerInterface[TrainerHypers]):
             """
             Checkpoint
             """
-            # Save checkpoint (always coupled with validation)
-            if is_distributed:
-                torch.distributed.barrier()
+            # Save checkpoint (always coupled with validation). All ranks build the
+            # state dicts; only rank 0 writes the file. The barrier afterwards makes
+            # every rank wait until the checkpoint has been flushed to disk.
             self.optimizer_state_dict = optimizer.state_dict()
             self.scheduler_state_dict = lr_scheduler.state_dict()
             self.epoch = epoch
@@ -582,6 +585,9 @@ class Trainer(TrainerInterface[TrainerHypers]):
                     (model.module if is_distributed else model),
                     Path(checkpoint_dir) / checkpoint_name,
                 )
+
+            if is_distributed:
+                torch.distributed.barrier()
 
         start_epoch = 0 if self.epoch is None else self.epoch + 1
 
@@ -713,9 +719,12 @@ class Trainer(TrainerInterface[TrainerHypers]):
                             scaled_predictions, scaled_targets, extra_data
                         )
 
+                    # Rank-local estimate: this block only runs on the main process,
+                    # so we must NOT request a distributed finalize (it would call
+                    # collectives that the other ranks never reach -> deadlock).
                     finalized_train_info = train_rmse_calculator.finalize(
                         not_per_atom=["positions_gradients"] + per_structure_targets,
-                        is_distributed=is_distributed,
+                        is_distributed=False,
                         device=device,
                     )
                     if self.hypers["log_mae"]:
@@ -723,7 +732,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
                             train_mae_calculator.finalize(
                                 not_per_atom=["positions_gradients"]
                                 + per_structure_targets,
-                                is_distributed=is_distributed,
+                                is_distributed=False,
                                 device=device,
                             )
                         )
@@ -776,10 +785,15 @@ class Trainer(TrainerInterface[TrainerHypers]):
             )
             
             # Compute train metrics if they are to be logged this epoch:
+            # The train calculators are only updated on the main process (see the
+            # per-step block above), so this is a rank-local finalize: a distributed
+            # finalize would just aggregate rank 0's data with empty contributions
+            # from the other ranks and yield the same numbers at the cost of an
+            # extra collective.
             if epoch == start_epoch or epoch % self.hypers["log_interval"] == 0:
                 finalized_train_info = train_rmse_calculator.finalize(
                     not_per_atom=["positions_gradients"] + per_structure_targets,
-                    is_distributed=is_distributed,
+                    is_distributed=False,
                     device=device,
                 )
                 if self.hypers["log_mae"]:
@@ -787,7 +801,7 @@ class Trainer(TrainerInterface[TrainerHypers]):
                         train_mae_calculator.finalize(
                             not_per_atom=["positions_gradients"]
                             + per_structure_targets,
-                            is_distributed=is_distributed,
+                            is_distributed=False,
                             device=device,
                         )
                     )

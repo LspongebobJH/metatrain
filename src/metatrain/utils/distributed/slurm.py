@@ -26,11 +26,14 @@ def is_slurm_main_process() -> bool:
 
 class DistributedEnvironment:
     """
-    Distributed environment for Slurm.
+    Distributed environment for Slurm and torchrun.
 
-    This class sets up the distributed environment on Slurm. It reads
-    the necessary environment variables and sets them for use in the
-    PyTorch distributed utilities. Modified from
+    This class sets up the distributed environment. When running within a SLURM
+    job, it reads the SLURM-specific environment variables and derives the
+    standard PyTorch distributed variables from them. Otherwise (e.g. when
+    launched with ``torchrun``), it relies on the standard variables
+    (``MASTER_ADDR``, ``MASTER_PORT``, ``WORLD_SIZE``, ``RANK``, ``LOCAL_RANK``)
+    that the launcher has already set. Modified from
     https://github.com/Lumi-supercomputer/lumi-reframe-tests/blob/main/checks/apps/deeplearning/pytorch/src/pt_distr_env.py.
 
     :param port: The port to use for communication in the distributed
@@ -46,12 +49,30 @@ class DistributedEnvironment:
         self.local_rank = int(os.environ["LOCAL_RANK"])
 
     def _setup_distr_env(self, port: int) -> None:
-        hostnames = hostlist.expand_hostlist(os.environ["SLURM_JOB_NODELIST"])
-        os.environ["MASTER_ADDR"] = hostnames[0]  # set first node as master
-        os.environ["MASTER_PORT"] = str(port)  # set port for communication
-        os.environ["WORLD_SIZE"] = os.environ["SLURM_NTASKS"]
-        os.environ["RANK"] = os.environ["SLURM_PROCID"]
-        os.environ["LOCAL_RANK"] = os.environ["SLURM_LOCALID"]
+        if is_slurm():
+            hostnames = hostlist.expand_hostlist(os.environ["SLURM_JOB_NODELIST"])
+            os.environ["MASTER_ADDR"] = hostnames[0]  # set first node as master
+            os.environ["MASTER_PORT"] = str(port)  # set port for communication
+            os.environ["WORLD_SIZE"] = os.environ["SLURM_NTASKS"]
+            os.environ["RANK"] = os.environ["SLURM_PROCID"]
+            os.environ["LOCAL_RANK"] = os.environ["SLURM_LOCALID"]
+        else:
+            # Launched with torchrun (or another launcher that sets the standard
+            # variables). MASTER_ADDR/MASTER_PORT/WORLD_SIZE/RANK/LOCAL_RANK are
+            # already in the environment; only set MASTER_PORT as a fallback.
+            os.environ.setdefault("MASTER_PORT", str(port))
+
+        missing = [
+            var
+            for var in ("MASTER_ADDR", "MASTER_PORT", "WORLD_SIZE", "RANK", "LOCAL_RANK")
+            if var not in os.environ
+        ]
+        if missing:
+            raise RuntimeError(
+                "Distributed environment variables are not set: "
+                f"{', '.join(missing)}. When not running under SLURM, launch the "
+                "training with `torchrun` so these are set automatically."
+            )
 
         logging.info(
             f"Distributed environment set up with "
