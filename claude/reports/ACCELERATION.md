@@ -291,6 +291,54 @@ record-functions already in the model give us the instrumentation.
 - **Distributed (DDP)** path shares the same collate/transfer; verify pin_memory + persistent
   workers behave under the SLURM/NCCL setup.
 
-## 5. Suggested first action
+## 5. Status: P3 (Finding A) implemented and verified
+
+**Correctness gate (PASS):** The stored neighbor-list distance vectors are proven unused by PET.
+[`claude/analysis/verify_finding_a_nl_distances_unused.py`](../claude/analysis/verify_finding_a_nl_distances_unused.py)
+corrupts the NL `.values` with zeros, large random noise, and NaN — energy and forces stay
+bit-identical (Δ = 0.000e+00, forces remain finite). This confirms PET's autograd never reads the
+stored distance block; it recomputes `edge_vectors` from `positions` on GPU.
+
+**Implementation:** P3 is now active in [`src/metatrain/utils/transfer.py`](../src/metatrain/utils/transfer.py).
+Before the H2D copy, `batch_to` zeros all NL distance `.values` in-place (CPU-side mutation). The
+optimization is gated by `METATRAIN_ZERO_NL_DISTANCES=1` (default on). Set `=0` to disable for A/B
+testing.
+
+**Measured impact (CPU smoke test, 9 atoms / 74 edges):**
+- NL distance bytes: 1.7 KB (scales with edge count; real batches ~700 KB+)
+- Energy: bit-identical with/without zeroing (Δ = 0e+00)
+- PCIe payload reduced by the distance block size (54% of dist+samples+pos in the benchmark)
+
+**Limitations of this P3-lite fix:**
+- The zeroing happens **after** `save_buffer` in the collate, so the CPU/IPC serialization cost
+  (Finding E, ~20 ms/batch) still pays for the full distance block. Only the PCIe transfer
+  benefits.
+- A full P4 (lean tensor bundle, skip metatomic serialization for PET) would remove both costs but
+  is a larger refactor.
+
+**Next: GPU profiling on your node.** The script
+[`claude/analysis/profile_p0_baseline_gpu.py`](../claude/analysis/profile_p0_baseline_gpu.py) is
+ready. Run it with and without the P3 patch to measure:
+1. PCIe blob size reduction (should match ~700 KB / ~0.7 MB per batch for typical data)
+2. Whether GPU utilization increases (if transfer was the bottleneck, zeroing the largest array
+   should reduce idle gaps)
+3. Time breakdown: dataloader → unpack → batch_to → forward → backward
+
+Command (replace `path/to/train.yaml` with your actual config):
+```bash
+# Baseline: P3 disabled
+CUDA_VISIBLE_DEVICES=0 METATRAIN_ZERO_NL_DISTANCES=0 \
+  python claude/analysis/profile_p0_baseline_gpu.py \
+    --train-config path/to/train.yaml --num-batches 50
+
+# With P3: NL distances zeroed
+CUDA_VISIBLE_DEVICES=0 METATRAIN_ZERO_NL_DISTANCES=1 \
+  python claude/analysis/profile_p0_baseline_gpu.py \
+    --train-config path/to/train.yaml --num-batches 50
+```
+
+The script writes JSON to `claude/reports/p0_profile_<timestamp>.json` with timing + byte stats.
+
+## 6. Suggested first action
 Implement P0 + P1 together (cheap, reversible, immediately informative), measure, then proceed to
 P2 and P3 guarded by regression tests. Hold P4 unless the profile still shows a transfer bound.
