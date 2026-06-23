@@ -97,7 +97,7 @@ def get_scheduler(
 
 
 class Trainer(TrainerInterface[TrainerHypers]):
-    __checkpoint_version__ = 15
+    __checkpoint_version__ = 14
 
     def __init__(self, hypers: TrainerHypers) -> None:
         super().__init__(hypers)
@@ -441,10 +441,11 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 # (load_state_dict restores the old LR, but we want the new one)
                 if restart_lr:
                     for param_group in optimizer.param_groups:
-                        param_group['lr'] = effective_lr
+                        param_group['initial_lr'] = restart_lr
+                        param_group['lr'] = restart_lr
                     logging.info(
                         f"Loaded optimizer state (momentum buffers) from checkpoint "
-                        f"and set LR to {effective_lr}"
+                        f"and set LR to {restart_lr}"
                     )
 
         # Create a learning rate scheduler
