@@ -509,6 +509,12 @@ def prepare_batch_full(
         centers, num_neighbors, max_neighbors
     )
 
+    # Convert edge arrays to NEF format
+    edge_vectors_nef = edge_array_to_nef(edge_vectors, nef_indices)
+    edge_distances_nef = torch.sqrt(torch.sum(edge_vectors_nef**2, dim=2) + 1e-15)
+    element_indices_neighbors_nef = edge_array_to_nef(element_indices_neighbors, nef_indices)
+    cutoff_factors_nef = edge_array_to_nef(cutoff_factors, nef_indices, nef_mask, 0.0)
+
     # ========== Step 8: Compute reverse neighbor list for message passing ==========
     # Find corresponding edges (i->j  and j->i with opposite cell shift)
     corresponding_edges = get_corresponding_edges(centers, neighbors, cell_shifts)
@@ -533,27 +539,33 @@ def prepare_batch_full(
 
     # ========== Step 9: Return all tensors ==========
     return {
-        "element_indices_nodes": element_indices_nodes,
-        "element_indices_neighbors": element_indices_neighbors,
-        "edge_vectors": edge_vectors,
-        "edge_distances": edge_distances,
-        "nef_mask": nef_mask,
-        "reverse_neighbor_index": reverse_neighbor_index,
-        "cutoff_factors": cutoff_factors,
-        "system_indices": system_indices,
-        "sample_indices": sample_indices,
-        "species": species,
-        "atomic_cutoffs_stats": atomic_cutoffs_stats,
-        "n_atoms_per_system": sizes_tensor,
-        "n_edges_per_system": num_edges_tensor,
-        # Additional useful tensors
+        # Main outputs matching systems_to_batch() - all in NEF format where applicable
+        "element_indices_nodes": element_indices_nodes,  # [n_atoms]
+        "element_indices_neighbors": element_indices_neighbors_nef,  # [n_atoms, max_neighbors]
+        "edge_vectors": edge_vectors_nef,  # [n_atoms, max_neighbors, 3]
+        "edge_distances": edge_distances_nef,  # [n_atoms, max_neighbors]
+        "nef_mask": nef_mask,  # [n_atoms, max_neighbors]
+        "reverse_neighbor_index": reverse_neighbor_index,  # [n_atoms * max_neighbors]
+        "cutoff_factors": cutoff_factors_nef,  # [n_atoms, max_neighbors]
+        "system_indices": system_indices,  # [n_atoms]
+        "sample_indices": sample_indices,  # [n_atoms]
+        "species": species,  # [n_atoms]
+        "atomic_cutoffs_stats": atomic_cutoffs_stats,  # [n_atoms]
+        "n_atoms_per_system": sizes_tensor,  # [batch_size]
+        "n_edges_per_system": num_edges_tensor,  # [batch_size]
+        # Additional useful tensors (not in original output)
         "positions": positions,
         "cells": cells,
-        "centers": centers,
-        "neighbors": neighbors,
-        "cell_shifts": cell_shifts,
+        "centers": centers,  # edge format, after filtering
+        "neighbors": neighbors,  # edge format, after filtering
+        "cell_shifts": cell_shifts,  # edge format, after filtering
         "num_neighbors": num_neighbors,
         "max_neighbors": max_neighbors,
         "nef_indices": nef_indices,
         "nef_to_edges_neighbor": nef_to_edges_neighbor,
+        # Keep edge-format versions too for debugging
+        "edge_vectors_edge": edge_vectors,
+        "edge_distances_edge": edge_distances,
+        "element_indices_neighbors_edge": element_indices_neighbors,
+        "cutoff_factors_edge": cutoff_factors,
     }
