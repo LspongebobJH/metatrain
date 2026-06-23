@@ -447,41 +447,55 @@ def prepare_batch_full(
         device=device,
         dtype=torch.long
     )
-    element_indices_neighbors = element_indices_nodes[neighbors]
 
     # ========== Step 5: Adaptive cutoff (if requested) ==========
-    atomic_cutoffs_stats = None
     if num_neighbors_adaptive is not None:
-        if adaptive_cutoff_method == "grid":
-            atomic_cutoffs, atomic_cutoffs_stats = get_adaptive_cutoffs_grid(
-                cutoff=cutoff,
-                cutoff_width=cutoff_width,
-                num_neighbors_adaptive=num_neighbors_adaptive,
+        if adaptive_cutoff_method == "solver":
+            atomic_cutoffs = get_adaptive_cutoffs_solver(
                 centers=centers,
                 edge_distances=edge_distances,
+                num_neighbors_adaptive=num_neighbors_adaptive,
                 num_nodes=len(positions),
-                width=adaptive_cutoff_width,
+                cutoff=cutoff,
+                cutoff_width=cutoff_width,
             )
-        elif adaptive_cutoff_method == "solver":
-            atomic_cutoffs, atomic_cutoffs_stats = get_adaptive_cutoffs_solver(
-                cutoff=cutoff,
-                cutoff_width=cutoff_width,
-                num_neighbors_adaptive=num_neighbors_adaptive,
+        elif adaptive_cutoff_method == "grid":
+            atomic_cutoffs = get_adaptive_cutoffs_grid(
                 centers=centers,
                 edge_distances=edge_distances,
+                num_neighbors_adaptive=num_neighbors_adaptive,
                 num_nodes=len(positions),
+                cutoff=cutoff,
+                cutoff_width=adaptive_cutoff_width,
             )
         else:
             raise ValueError(f"Unknown adaptive cutoff method: {adaptive_cutoff_method}")
+
+        atomic_cutoffs_stats = atomic_cutoffs.detach()
+
+        # Symmetrize cutoffs between pairs (PET requires symmetry for ij -> ji indexing)
+        pair_cutoffs = (atomic_cutoffs[centers] + atomic_cutoffs[neighbors]) / 2.0
+
+        # Filter edges by adaptive cutoff
+        keep = torch.nonzero(edge_distances <= pair_cutoffs).squeeze(-1)
+        pair_cutoffs = pair_cutoffs.index_select(0, keep)
+        centers = centers.index_select(0, keep)
+        neighbors = neighbors.index_select(0, keep)
+        edge_vectors = edge_vectors.index_select(0, keep)
+        cell_shifts = cell_shifts.index_select(0, keep)
+        edge_distances = edge_distances.index_select(0, keep)
     else:
-        atomic_cutoffs = torch.full((len(positions),), cutoff, device=device)
+        pair_cutoffs = torch.full((len(centers),), cutoff, device=device, dtype=positions.dtype)
+        atomic_cutoffs_stats = torch.full((len(positions),), cutoff, device=device, dtype=positions.dtype)
+
+    # Compute element_indices_neighbors after potential edge filtering
+    element_indices_neighbors = element_indices_nodes[neighbors]
 
     # ========== Step 6: Apply cutoff function ==========
-    cutoff_per_edge = atomic_cutoffs[centers]
-    if cutoff_function == "ShiftedCosine":
-        cutoff_factors = cutoff_func_cosine(edge_distances, cutoff_per_edge, cutoff_width)
-    elif cutoff_function == "Bump":
-        cutoff_factors = cutoff_func_bump(edge_distances, cutoff_per_edge, cutoff_width)
+    if cutoff_function.lower() == "cosine":
+        cutoff_factors = cutoff_func_cosine(edge_distances, pair_cutoffs, cutoff_width)
+    elif cutoff_function.lower() == "bump":
+        cutoff_factors = cutoff_func_bump(edge_distances, pair_cutoffs, cutoff_width)
     else:
         raise ValueError(f"Unknown cutoff function: {cutoff_function}")
 
