@@ -410,3 +410,119 @@ def prepare_batch_full(
         torch.arange(size, device=device, dtype=torch.long)
         for size in sizes
     ])
+
+    # ========== Step 3: Compute edge vectors and distances ==========
+    pos_centers = positions[centers]
+    pos_neighbors = positions[neighbors]
+    edge_cells = cells[system_indices[centers]]
+    shifts_cartesian = torch.einsum("ij,ijk->ik", cell_shifts.float(), edge_cells)
+    edge_vectors = pos_neighbors - pos_centers + shifts_cartesian
+    edge_distances = torch.linalg.norm(edge_vectors, dim=1)
+
+    # ========== Step 4: Map species to element indices ==========
+    if all_species is None:
+        # Auto-detect from batch
+        all_species = sorted(species.unique().tolist())
+
+    species_to_index = {s: i for i, s in enumerate(all_species)}
+    element_indices_nodes = torch.tensor(
+        [species_to_index[s.item()] for s in species],
+        device=device,
+        dtype=torch.long
+    )
+    element_indices_neighbors = element_indices_nodes[neighbors]
+
+    # ========== Step 5: Adaptive cutoff (if requested) ==========
+    atomic_cutoffs_stats = None
+    if num_neighbors_adaptive is not None:
+        if adaptive_cutoff_method == "grid":
+            atomic_cutoffs, atomic_cutoffs_stats = get_adaptive_cutoffs_grid(
+                cutoff=cutoff,
+                cutoff_width=cutoff_width,
+                num_neighbors_adaptive=num_neighbors_adaptive,
+                centers=centers,
+                edge_distances=edge_distances,
+                num_nodes=len(positions),
+                width=adaptive_cutoff_width,
+            )
+        elif adaptive_cutoff_method == "solver":
+            atomic_cutoffs, atomic_cutoffs_stats = get_adaptive_cutoffs_solver(
+                cutoff=cutoff,
+                cutoff_width=cutoff_width,
+                num_neighbors_adaptive=num_neighbors_adaptive,
+                centers=centers,
+                edge_distances=edge_distances,
+                num_nodes=len(positions),
+            )
+        else:
+            raise ValueError(f"Unknown adaptive cutoff method: {adaptive_cutoff_method}")
+    else:
+        atomic_cutoffs = torch.full((len(positions),), cutoff, device=device)
+
+    # ========== Step 6: Apply cutoff function ==========
+    cutoff_per_edge = atomic_cutoffs[centers]
+    if cutoff_function == "ShiftedCosine":
+        cutoff_factors = cutoff_func_cosine(edge_distances, cutoff_per_edge, cutoff_width)
+    elif cutoff_function == "Bump":
+        cutoff_factors = cutoff_func_bump(edge_distances, cutoff_per_edge, cutoff_width)
+    else:
+        raise ValueError(f"Unknown cutoff function: {cutoff_function}")
+
+    # ========== Step 7: Convert to NEF (Node Edge Feature) layout ==========
+    # Count neighbors per node
+    num_neighbors = torch.bincount(centers, minlength=len(positions))
+    max_neighbors = num_neighbors.max().item()
+
+    # Get NEF indices and mask
+    nef_indices, nef_to_edges_neighbor, nef_mask = get_nef_indices(
+        centers, num_neighbors, max_neighbors
+    )
+
+    # ========== Step 8: Compute reverse neighbor list for message passing ==========
+    # Find corresponding edges (i->j  and j->i with opposite cell shift)
+    corresponding_edges = get_corresponding_edges(centers, neighbors, cell_shifts)
+
+    # Compute reversed neighbor list
+    reversed_neighbor_list = compute_reversed_neighbor_list(
+        nef_indices, corresponding_edges, nef_to_edges_neighbor, nef_mask
+    )
+    neighbors_index = edge_array_to_nef(neighbors, nef_indices).to(torch.int64)
+
+    # Flatten indexing: for accessing edges_ij[reversed_neighbor_list, neighbors_index]
+    reverse_neighbor_index = (
+        neighbors_index * neighbors_index.shape[1] + reversed_neighbor_list
+    )
+
+    # Replace padded indices with unique indices to avoid backward slowdown
+    # (see https://github.com/pytorch/pytorch/issues/41162)
+    num_padded = reverse_neighbor_index.numel() - centers.shape[0]
+    reverse_neighbor_index[~nef_mask] = torch.arange(
+        num_padded, device=reverse_neighbor_index.device
+    )
+
+    # ========== Step 9: Return all tensors ==========
+    return {
+        "element_indices_nodes": element_indices_nodes,
+        "element_indices_neighbors": element_indices_neighbors,
+        "edge_vectors": edge_vectors,
+        "edge_distances": edge_distances,
+        "nef_mask": nef_mask,
+        "reverse_neighbor_index": reverse_neighbor_index,
+        "cutoff_factors": cutoff_factors,
+        "system_indices": system_indices,
+        "sample_indices": sample_indices,
+        "species": species,
+        "atomic_cutoffs_stats": atomic_cutoffs_stats,
+        "n_atoms_per_system": sizes_tensor,
+        "n_edges_per_system": num_edges_tensor,
+        # Additional useful tensors
+        "positions": positions,
+        "cells": cells,
+        "centers": centers,
+        "neighbors": neighbors,
+        "cell_shifts": cell_shifts,
+        "num_neighbors": num_neighbors,
+        "max_neighbors": max_neighbors,
+        "nef_indices": nef_indices,
+        "nef_to_edges_neighbor": nef_to_edges_neighbor,
+    }
