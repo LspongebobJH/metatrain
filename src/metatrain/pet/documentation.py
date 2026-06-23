@@ -185,6 +185,11 @@ class TrainerHypers(TypedDict):
     """Fraction of training steps used for learning rate warmup."""
     learning_rate: float = 1e-4
     """Learning rate."""
+    restart_lr: Optional[float] = None
+    """Learning rate to use when restarting training from a checkpoint. If provided,
+    the learning rate scheduler will be reset using this value as the base learning
+    rate, with warmup and decay scheduled over the remaining epochs. If None (default),
+    the learning rate continues from the checkpoint's saved scheduler state."""
     weight_decay: Optional[float] = None
 
     log_interval: int = 1

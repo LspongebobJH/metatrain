@@ -57,6 +57,7 @@ def get_scheduler(
     optimizer: torch.optim.Optimizer,
     train_hypers: TrainerHypers,
     steps_per_epoch: int,
+    restart_epoch: Optional[int] = None,
 ) -> LambdaLR:
     """
     Get a CosineAnnealing learning-rate scheduler with warmup
@@ -64,9 +65,18 @@ def get_scheduler(
     :param optimizer: The optimizer for which to create the scheduler.
     :param train_hypers: The training hyperparameters.
     :param steps_per_epoch: The number of steps per epoch.
+    :param restart_epoch: If provided, compute total_steps from this epoch to the end
+                         (for restarting training). If None, use the full training schedule.
     :return: The learning rate scheduler.
     """
-    total_steps = train_hypers["num_epochs"] * steps_per_epoch
+    if restart_epoch is not None:
+        # When restarting, compute steps from restart_epoch to num_epochs
+        remaining_epochs = train_hypers["num_epochs"] - restart_epoch
+        total_steps = remaining_epochs * steps_per_epoch
+    else:
+        # Full training schedule
+        total_steps = train_hypers["num_epochs"] * steps_per_epoch
+
     warmup_steps = int(train_hypers["warmup_fraction"] * total_steps)
     min_lr_ratio = 0.0  # hardcoded for now, could be made configurable in the future
 
@@ -87,7 +97,7 @@ def get_scheduler(
 
 
 class Trainer(TrainerInterface[TrainerHypers]):
-    __checkpoint_version__ = 14
+    __checkpoint_version__ = 15
 
     def __init__(self, hypers: TrainerHypers) -> None:
         super().__init__(hypers)
@@ -393,35 +403,58 @@ class Trainer(TrainerInterface[TrainerHypers]):
             for grad, ginfo in info["gradients"].items():
                 logging.info(f"\t{name}::{grad}: {ginfo}")
 
+        restart_lr = self.hypers.get("restart_lr")
+        logging.info(
+            f"Base learning rate: {self.hypers['learning_rate']} "
+        )
+        if restart_lr:
+            # Use restart_lr and reset the optimizer state
+            effective_lr = restart_lr
+            logging.info(
+                f"Restarting from epoch {self.epoch} with new learning rate: {effective_lr}"
+            )
+        else:
+            # Use the original learning rate
+            effective_lr = self.hypers["learning_rate"]
+
         if self.hypers["weight_decay"] is not None:
             optimizer = torch.optim.AdamW(
                 model.parameters(),
-                lr=self.hypers["learning_rate"],
+                lr=effective_lr,
                 weight_decay=self.hypers["weight_decay"],
             )
         else:
             optimizer = torch.optim.Adam(
-                model.parameters(), lr=self.hypers["learning_rate"]
+                model.parameters(), lr=effective_lr
             )
 
-        if self.optimizer_state_dict is not None:
+        if self.optimizer_state_dict is not None and not restart_lr:
             # try to load the optimizer state dict, but this is only possible
             # if there are no new targets in the model (new parameters)
             if not (model.module if is_distributed else model).has_new_targets:
                 optimizer.load_state_dict(self.optimizer_state_dict)
 
         # Create a learning rate scheduler
-        lr_scheduler = get_scheduler(optimizer, self.hypers, len(train_dataloader))
+        # Determine the restart epoch for scheduler calculation
+        if restart_lr:
+            # Schedule from restart epoch to end
+            restart_epoch = self.epoch + 1  # Next epoch after checkpoint
+            lr_scheduler = get_scheduler(optimizer, self.hypers, len(train_dataloader), restart_epoch)
+            logging.info(
+                f"Scheduler configured for remaining {self.hypers['num_epochs'] - restart_epoch} epochs "
+                f"(from epoch {restart_epoch} to {self.hypers['num_epochs']})"
+            )
+        else:
+            # Use full schedule or load saved state
+            lr_scheduler = get_scheduler(optimizer, self.hypers, len(train_dataloader))
 
-        if self.scheduler_state_dict is not None:
+        # Load scheduler state dict only if not using restart_lr
+        if self.scheduler_state_dict is not None and not restart_lr:
             # same as the optimizer, try to load the scheduler state dict
             if not (model.module if is_distributed else model).has_new_targets:
                 lr_scheduler.load_state_dict(self.scheduler_state_dict)
 
         per_structure_targets = self.hypers["per_structure_targets"]
-
-        # Log the initial learning rate:
-        logging.info(f"Base learning rate: {self.hypers['learning_rate']}")
 
         validation_metric_logger: Optional[MetricLogger] = None
 

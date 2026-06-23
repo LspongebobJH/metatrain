@@ -4,6 +4,7 @@ import argparse
 import logging
 import sys
 import traceback
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -74,7 +75,15 @@ def main():
 
     if callable == "train_model":
         # define and create `checkpoint_dir` based on current directory, date and time
-        checkpoint_dir = Path(datetime.now().strftime("outputs/%Y-%m-%d/%H-%M-%S"))
+        checkpoint_dir = os.getenv(
+            "OUTPUTS_DIR", 
+            None
+        )
+        if checkpoint_dir is None:
+            checkpoint_dir = Path(datetime.now().strftime("outputs/%Y-%m-%d/%H-%M-%S"))
+        else:
+            checkpoint_dir = Path(checkpoint_dir)
+            
         if is_main_process():
             i = 0
             while True:

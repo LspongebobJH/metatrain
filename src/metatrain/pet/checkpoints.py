@@ -296,6 +296,77 @@ def model_update_v13_v14(checkpoint: dict) -> None:
     pass # jiahang: debug! this may cause issues with old checkpoints, need to check carefully before removing these entries
 
 
+def model_update_v14_v15(checkpoint: dict) -> None:
+    """
+    Update a v14 checkpoint to v15.
+
+    1. Renames non_conservative_force (singular) → non_conservative_forces (plural)
+    2. Fixes quantity='forces' (plural) → quantity='force' (singular) for ALL targets
+
+    The standard naming convention:
+    - Target names: forces, non_conservative_forces (PLURAL)
+    - Quantities: force (SINGULAR)
+
+    :param checkpoint: The checkpoint to update.
+    """
+    # 1. Update dataset_info.targets
+    if "model_data" in checkpoint and "dataset_info" in checkpoint["model_data"]:
+        dataset_info = checkpoint["model_data"]["dataset_info"]
+
+        # Handle TargetInfoDict or dict
+        if hasattr(dataset_info, "targets"):
+            targets = dataset_info.targets
+        elif isinstance(dataset_info, dict) and "targets" in dataset_info:
+            targets = dataset_info["targets"]
+        else:
+            targets = None
+
+        if targets:
+            # 1a. Rename non_conservative_force → non_conservative_forces
+            if "non_conservative_force" in targets:
+                targets["non_conservative_forces"] = targets.pop("non_conservative_force")
+
+            # 1b. Fix quantity='forces' → 'force' for ALL targets
+            for target_name, target_info in targets.items():
+                if hasattr(target_info, 'quantity') and target_info.quantity == 'forces':
+                    # For TargetInfo objects, set the quantity attribute
+                    # Note: TargetInfo might be immutable, so we create a new one
+                    from metatrain.utils.data import TargetInfo
+                    targets[target_name] = TargetInfo(
+                        quantity='force',  # Correct: singular
+                        unit=target_info.unit,
+                        layout=target_info.layout,
+                        description=target_info.description if hasattr(target_info, 'description') else ''
+                    )
+                elif isinstance(target_info, dict) and target_info.get('quantity') == 'forces':
+                    target_info['quantity'] = 'force'  # Correct: singular
+
+    # 2. Update model_state_dict keys
+    for state_dict_key in ["model_state_dict", "best_model_state_dict"]:
+        if state_dict_key in checkpoint and checkpoint[state_dict_key] is not None:
+            state_dict = checkpoint[state_dict_key]
+
+            # Find all keys with "non_conservative_force" (singular) that need renaming
+            # Must NOT rename keys that already have "non_conservative_forces" (plural)
+            import re
+            keys_to_rename = []
+            for k in state_dict.keys():
+                # Check if key contains "non_conservative_force" not followed by 's'
+                if re.search(r'non_conservative_force(?!s)', k):
+                    keys_to_rename.append(k)
+
+            for old_key in keys_to_rename:
+                # Replace "non_conservative_force" with "non_conservative_forces"
+                # Only when NOT already followed by 's' (negative lookahead)
+                new_key = re.sub(
+                    r'non_conservative_force(?!s)',
+                    'non_conservative_forces',
+                    old_key
+                )
+                state_dict[new_key] = state_dict.pop(old_key)
+
+
+
 ###########################
 # TRAINER #################
 ###########################
