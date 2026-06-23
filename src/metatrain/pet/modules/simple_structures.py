@@ -294,6 +294,23 @@ def prepare_batch(
     }
 
 
+def dict_to_simple_system(d: Dict[str, torch.Tensor]) -> SimpleSystem:
+    """Convert a dictionary to a SimpleSystem object."""
+    return SimpleSystem(
+        positions=d["positions"],
+        types=d["types"],
+        cell=d["cell"],
+        pbc=d.get("pbc", torch.tensor([True, True, True])),
+        neighbor_pairs=d.get("neighbor_pairs"),
+        neighbor_shifts=d.get("neighbor_shifts"),
+        neighbor_distances=d.get("neighbor_distances"),
+        energy=d.get("energy"),
+        forces=d.get("forces"),
+        stress=d.get("stress"),
+        metadata=d.get("metadata"),
+    )
+
+
 def prepare_batch_full(
     systems: Union[List[SimpleSystem], List[Dict[str, torch.Tensor]]],
     cutoff: float,
