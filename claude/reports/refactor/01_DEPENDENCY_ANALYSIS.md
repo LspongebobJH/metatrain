@@ -525,3 +525,171 @@ Multiple test files create System objects for testing:
    - `components`: Labels for tensor components (e.g., xyz for vectors)
    - `properties`: Labels for feature/output dimensions
    - `keys`: Labels distinguishing different blocks (e.g., species_center)
+
+## 4. All metatomic.System Usage Locations
+
+### 4.1 In `model.py`
+
+| Line | Context | Usage Type |
+|------|---------|------------|
+| 11-17 | Import | `from metatomic.torch import AtomisticModel, ModelCapabilities, ModelMetadata, ModelOutput, NeighborListOptions, System` |
+| 309 | Parameter | `def forward(self, systems: List[System], ...)` |
+| 403 | Docstring | Documents System parameter format |
+| 770 | Parameter | `def _calculate_long_range_features(self, systems: List[System], ...)` |
+| 1111 | Parameter | `def _get_atomic_predictions_tmaps(systems: List[System], ...)` |
+| 1463 | Parameter | `def _get_stresses_from_rank_2_cartesian(systems: List[System], ...)` |
+
+### 4.2 In `modules/structures.py`
+
+| Line | Context | Usage Type |
+|------|---------|------------|
+| 5 | Import | `from metatomic.torch import NeighborListOptions, System` |
+| 18 | Parameter | `def concatenate_structures(systems: List[System], ...)` |
+| 50-64 | System access | Accesses: `system.get_neighbor_list()`, `system.positions`, `system.types`, `system.cell`, `len(system)`, `system.device` |
+| 116 | Parameter | `def systems_to_batch(systems: List[System], ...)` |
+
+### 4.3 Critical System Properties Used
+
+```python
+# Properties accessed in PET code:
+system.positions          # torch.Tensor [n_atoms, 3] - atomic positions
+system.types              # torch.Tensor [n_atoms] - atomic numbers (Z)
+system.cell               # torch.Tensor [3, 3] - lattice vectors
+system.device             # torch.device - device location
+len(system)               # int - number of atoms
+
+# Methods called:
+system.known_neighbor_lists()              # List[str] - available neighbor lists
+system.get_neighbor_list(nl_options)       # NeighborList object
+  ↳ neighbor_list.samples.values           # torch.Tensor [n_edges, 5]
+                                           # [center, neighbor, shift_x, shift_y, shift_z]
+```
+
+### 4.4 NeighborListOptions Structure
+
+```python
+NeighborListOptions(
+    cutoff: float,              # Cutoff radius
+    full_list: bool,            # Include both i->j and j->i
+    requestors: str             # Identifier (e.g., "pet")
+)
+```
+
+## 5. Critical Dependencies That MUST Be Preserved
+
+### 5.1 Neighbor List Format ⚠️ CRITICAL
+
+**What**: The neighbor list must be in metatomic format with specific structure.
+
+**Why Critical**: 
+- PET's NEF (Node Edge Feature) representation depends on exact neighbor list format
+- Message passing requires both forward and backward edges
+- Adaptive cutoffs require per-atom cutoff modification
+
+**Current Implementation**:
+```python
+# In modules/structures.py:52
+neighbor_list = system.get_neighbor_list(neighbor_list_options)
+nl_values = neighbor_list.samples.values  # [n_edges, 5]
+centers = nl_values[:, 0]                 # center atom indices
+neighbors = nl_values[:, 1]               # neighbor atom indices
+cell_shifts = nl_values[:, 2:]            # [shift_x, shift_y, shift_z]
+```
+
+**Refactoring Impact**:
+- If replacing metatomic.System, must provide equivalent neighbor list interface
+- Edge ordering matters for correctness
+- Full lists (both i->j and j->i) are required
+
+**Files Affected**: `modules/structures.py:52`, `modules/nef.py` (entire file)
+
+### 5.2 NEF Array Representation ⚠️ CRITICAL
+
+**What**: Node Edge Feature arrays with shape `[n_nodes, n_edges_per_node, features]`
+
+**Why Critical**:
+- Core data structure for PET's attention mechanism
+- Enables efficient batched attention over variable-size neighborhoods
+- Required for bidirectional message passing
+
+**Current Implementation**:
+```python
+# In modules/nef.py:get_nef_indices()
+# Converts edge arrays [n_edges, ...] to NEF layout [n_nodes, max_neighbors, ...]
+nef_indices, nef_to_edges_neighbor, nef_mask = get_nef_indices(
+    centers, num_neighbors, n_edges_per_node
+)
+```
+
+**Refactoring Impact**:
+- This is PET-specific and independent of metatomic/metatensor
+- Should NOT be changed unless fundamentally redesigning PET architecture
+- Can be simplified if we control neighbor list format
+
+**Files Affected**: `modules/nef.py` (entire file), `modules/transformer.py` (attention operations)
+
+### 5.3 TensorMap Structure for Outputs ⚠️ CRITICAL
+
+**What**: All predictions and targets are metatensor.TensorMap objects
+
+**Why Critical**:
+- Loss functions expect TensorMap structure to iterate over blocks
+- Each block can have different species, components, properties
+- Gradient computation (forces, stress) relies on TensorMap gradients
+- Evaluation metrics aggregate over TensorMap blocks
+
+**Current Implementation**:
+```python
+# In model.py:1196
+atomic_predictions_tmap_dict[output_name] = TensorMap(
+    keys=self.component_labels[output_name][output_idx][layer_idx].keys,
+    blocks=blocks_for_this_output
+)
+```
+
+**Refactoring Impact**:
+- Loss computation in `utils/loss.py` iterates over TensorMap blocks
+- Metrics in `utils/metrics.py` aggregate over blocks
+- If replacing metatensor, must provide equivalent block-based structure
+- Alternative: Flatten to simple tensors and track metadata separately
+
+**Files Affected**: 
+- `model.py:615, 813, 863, 986, 1196`
+- `utils/loss.py:143` (compute_flattened)
+- `utils/metrics.py` (all metric accumulators)
+- `trainer.py:539, 707` (loss and metric computation)
+
+### 5.4 systems_to_batch() Output Format ⚠️ CRITICAL
+
+**What**: Converts List[System] to batched tensors for model forward pass
+
+**Why Critical**:
+- Only interface between metatomic.System and PET internals
+- All downstream processing depends on these exact outputs
+- Edge vector computation requires positions + cell information
+
+**Current Output Signature**:
+```python
+(
+    element_indices_nodes,        # [n_atoms] int
+    element_indices_neighbors,    # [n_atoms, max_neighbors] int
+    edge_vectors,                 # [n_atoms, max_neighbors, 3] float
+    edge_distances,               # [n_atoms, max_neighbors] float
+    padding_mask,                 # [n_atoms, max_neighbors] bool
+    reverse_neighbor_index,       # [n_atoms * max_neighbors] int64
+    cutoff_factors,               # [n_atoms, max_neighbors] float
+    system_indices,               # [n_atoms] int
+    sample_labels,                # metatensor.Labels [n_atoms, 2]
+    species,                      # [n_atoms] int
+    atomic_cutoffs_stats,         # Optional[Dict]
+)
+```
+
+**Refactoring Impact**:
+- This is the PRIMARY target for simplification
+- Can be rewritten to work with simpler data structures
+- Must maintain exact output format for backward compatibility
+
+**Files Affected**: `modules/structures.py:116`, `model.py:444` (caller)
+
+### 5.5 CollateEOF
