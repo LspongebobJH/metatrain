@@ -327,34 +327,79 @@ def prepare_batch_full(
     This function replicates ALL the logic from the original systems_to_batch():
     - Concatenates multiple systems into a single batch
     - Computes NEF (Node Edge Feature) layout for efficient message passing
-    - Applies adaptive cutoff if requested
+    - Applies adaptive cutoff if requested (with symmetrized pair cutoffs)
+    - Filters edges based on adaptive cutoff
     - Computes all necessary indices and masks for PET model
 
+    NEF Format Explanation:
+    -----------------------
+    NEF (Node Edge Feature) format converts edge arrays from shape [n_edges, ...]
+    to shape [n_atoms, max_neighbors, ...]. This allows efficient vectorized
+    operations over all neighbors of each atom simultaneously. Atoms with fewer
+    neighbors than max_neighbors have their extra slots padded (masked by nef_mask).
+
     Args:
-        systems: List of SimpleSystem objects or dicts
-        cutoff: Maximum cutoff distance
-        cutoff_width: Width of the cutoff smoothing region
-        cutoff_function: "ShiftedCosine" or "Bump"
-        num_neighbors_adaptive: If not None, target average neighbor count for adaptive cutoff
-        adaptive_cutoff_width: Width for adaptive cutoff Gaussian (if None, auto-computed)
-        adaptive_cutoff_method: "solver" or "grid" for adaptive cutoff
-        all_species: List of all species to map to element indices (if None, auto-detected)
+        systems: List of SimpleSystem objects or dicts with keys:
+            - positions: [n_atoms, 3]
+            - types: [n_atoms] atomic numbers
+            - cell: [3, 3]
+            - neighbor_pairs: [n_edges, 2] (center, neighbor indices)
+            - neighbor_shifts: [n_edges, 3] (cell shift vectors)
+        cutoff: Maximum cutoff distance (Angstroms)
+        cutoff_width: Width of the cutoff smoothing region (Angstroms)
+        cutoff_function: "cosine" or "bump" (case insensitive)
+        num_neighbors_adaptive: If not None, use adaptive cutoff to target this
+            average number of neighbors per atom
+        adaptive_cutoff_width: Width parameter for adaptive cutoff Gaussian weighting
+            (only used with method="grid"; if None, auto-computed from slope)
+        adaptive_cutoff_method: "solver" (Newton-bisection) or "grid" (probe grid)
+        all_species: List of all atomic numbers in dataset (for species indexing).
+            If None, auto-detected from the batch (may cause issues with unseen species).
 
     Returns:
-        Dict with these tensors (matching systems_to_batch() output):
-            - element_indices_nodes: [n_atoms] species mapped to element indices
-            - element_indices_neighbors: [n_edges] neighbor species mapped to indices
-            - edge_vectors: [n_edges, 3] displacement vectors
-            - edge_distances: [n_edges] distances
-            - nef_mask: [n_atoms, max_neighbors] boolean mask for NEF padding
-            - reverse_neighbor_index: [n_atoms * max_neighbors] for message reversal
-            - cutoff_factors: [n_edges] cutoff function values
-            - system_indices: [n_atoms] which system each atom belongs to
-            - sample_indices: [n_atoms] atom index within its system
-            - species: [n_atoms] raw atomic types
-            - atomic_cutoffs_stats: Optional dict with adaptive cutoff statistics
-            - n_atoms_per_system: [batch_size] atoms per system
-            - n_edges_per_system: [batch_size] edges per system
+        Dict[str, torch.Tensor] with keys:
+
+        Core outputs (matching systems_to_batch() tuple order):
+        -------------------------------------------------------
+        - element_indices_nodes: [n_atoms] Species mapped to consecutive indices 0, 1, 2, ...
+        - element_indices_neighbors: [n_atoms, max_neighbors] Neighbor species in NEF format
+        - edge_vectors: [n_atoms, max_neighbors, 3] Displacement vectors in NEF format
+        - edge_distances: [n_atoms, max_neighbors] Distances in NEF format
+        - nef_mask: [n_atoms, max_neighbors] Boolean mask (True = real neighbor, False = padding)
+        - reverse_neighbor_index: [n_atoms * max_neighbors] Flat indices for j->i lookup
+            given i->j. For message passing: edges_ji = edges_ij.view(-1, ...)[reverse_neighbor_index]
+        - cutoff_factors: [n_atoms, max_neighbors] Cutoff function values in NEF format
+        - system_indices: [n_atoms] Which system (0, 1, 2, ...) each atom belongs to
+        - sample_indices: [n_atoms] Index of atom within its system (0 to n_atoms_in_system-1)
+        - species: [n_atoms] Raw atomic types (atomic numbers as in input)
+        - atomic_cutoffs_stats: [n_atoms] Per-atom cutoff radius (detached). With adaptive
+            cutoff, this is the adapted radius; otherwise all equal to `cutoff`.
+        - n_atoms_per_system: [batch_size] Number of atoms in each system
+        - n_edges_per_system: [batch_size] Number of edges in each system (after adaptive filtering)
+
+        Additional outputs (not in original systems_to_batch):
+        -------------------------------------------------------
+        - positions: [n_atoms, 3] Concatenated positions
+        - cells: [batch_size, 3, 3] Cell vectors for each system
+        - centers: [n_edges_filtered] Center atom indices in edge format
+        - neighbors: [n_edges_filtered] Neighbor atom indices in edge format
+        - cell_shifts: [n_edges_filtered, 3] Cell shifts in edge format
+        - num_neighbors: [n_atoms] Count of neighbors for each atom
+        - max_neighbors: int, maximum number of neighbors any atom has
+        - nef_indices: [n_atoms, max_neighbors] Indices for edge->NEF conversion
+        - nef_to_edges_neighbor: [n_edges_filtered] Within-row position for NEF->edge
+        - edge_vectors_edge: [n_edges_filtered, 3] Edge vectors before NEF conversion
+        - edge_distances_edge: [n_edges_filtered] Edge distances before NEF conversion
+        - element_indices_neighbors_edge: [n_edges_filtered] Element indices before NEF
+        - cutoff_factors_edge: [n_edges_filtered] Cutoff factors before NEF conversion
+
+    Note on Adaptive Cutoff:
+    ------------------------
+    When num_neighbors_adaptive is set, the function:
+    1. Computes per-atom adaptive cutoffs targeting the specified neighbor count
+    2. Symmetrizes cutoffs: pair_cutoff_ij = (cutoff_i + cutoff_j) / 2
+    3. Filters edges where distance > pair_cutoff
+    4. This changes the number of edges, affecting all edge-related outputs
     """
     # Convert dicts to SimpleSystem if needed
     if len(systems) == 0:
