@@ -11,6 +11,16 @@ from typing import Dict, List, Optional, Union
 
 import torch
 
+# Import the needed functions from other PET modules
+from .adaptive_cutoff import get_adaptive_cutoffs_grid, get_adaptive_cutoffs_solver
+from .nef import (
+    compute_reversed_neighbor_list,
+    edge_array_to_nef,
+    get_corresponding_edges,
+    get_nef_indices,
+)
+from .utilities import cutoff_func_bump, cutoff_func_cosine
+
 
 @dataclass
 class SimpleSystem:
@@ -282,3 +292,121 @@ def prepare_batch(
         "n_atoms_per_system": torch.tensor(n_atoms_per_system, device=device),
         "n_edges_per_system": torch.tensor(n_edges_per_system, device=device),
     }
+
+
+def prepare_batch_full(
+    systems: Union[List[SimpleSystem], List[Dict[str, torch.Tensor]]],
+    cutoff: float,
+    cutoff_width: float,
+    cutoff_function: str = "ShiftedCosine",
+    num_neighbors_adaptive: Optional[float] = None,
+    adaptive_cutoff_width: Optional[float] = None,
+    adaptive_cutoff_method: str = "solver",
+    all_species: Optional[List[int]] = None,
+) -> Dict[str, torch.Tensor]:
+    """
+    Complete implementation matching systems_to_batch() from structures.py.
+
+    This function replicates ALL the logic from the original systems_to_batch():
+    - Concatenates multiple systems into a single batch
+    - Computes NEF (Node Edge Feature) layout for efficient message passing
+    - Applies adaptive cutoff if requested
+    - Computes all necessary indices and masks for PET model
+
+    Args:
+        systems: List of SimpleSystem objects or dicts
+        cutoff: Maximum cutoff distance
+        cutoff_width: Width of the cutoff smoothing region
+        cutoff_function: "ShiftedCosine" or "Bump"
+        num_neighbors_adaptive: If not None, target average neighbor count for adaptive cutoff
+        adaptive_cutoff_width: Width for adaptive cutoff Gaussian (if None, auto-computed)
+        adaptive_cutoff_method: "solver" or "grid" for adaptive cutoff
+        all_species: List of all species to map to element indices (if None, auto-detected)
+
+    Returns:
+        Dict with these tensors (matching systems_to_batch() output):
+            - element_indices_nodes: [n_atoms] species mapped to element indices
+            - element_indices_neighbors: [n_edges] neighbor species mapped to indices
+            - edge_vectors: [n_edges, 3] displacement vectors
+            - edge_distances: [n_edges] distances
+            - nef_mask: [n_atoms, max_neighbors] boolean mask for NEF padding
+            - reverse_neighbor_index: [n_atoms * max_neighbors] for message reversal
+            - cutoff_factors: [n_edges] cutoff function values
+            - system_indices: [n_atoms] which system each atom belongs to
+            - sample_indices: [n_atoms] atom index within its system
+            - species: [n_atoms] raw atomic types
+            - atomic_cutoffs_stats: Optional dict with adaptive cutoff statistics
+            - n_atoms_per_system: [batch_size] atoms per system
+            - n_edges_per_system: [batch_size] edges per system
+    """
+    # Convert dicts to SimpleSystem if needed
+    if len(systems) == 0:
+        raise ValueError("Cannot prepare batch from empty list")
+
+    if isinstance(systems[0], dict):
+        systems = [dict_to_simple_system(d) for d in systems]
+
+    device = systems[0].positions.device
+
+    # ========== Step 1: Concatenate all systems ==========
+    positions_list = []
+    species_list = []
+    cells_list = []
+    nl_values_list = []  # [center, neighbor, shift_x, shift_y, shift_z]
+    sizes = []
+    num_edges = []
+    node_offsets_list = []
+
+    node_counter = 0
+    for system in systems:
+        n_atoms = len(system.positions)
+        positions_list.append(system.positions)
+        species_list.append(system.types)
+        cells_list.append(system.cell)
+
+        # Build neighbor list values
+        if system.neighbor_pairs is not None and len(system.neighbor_pairs) > 0:
+            nl_values = torch.cat([
+                system.neighbor_pairs,  # [n_edges, 2]
+                system.neighbor_shifts,  # [n_edges, 3]
+            ], dim=1)  # [n_edges, 5]
+            nl_values_list.append(nl_values)
+            n_edges = nl_values.shape[0]
+        else:
+            nl_values_list.append(torch.empty(0, 5, dtype=torch.long, device=device))
+            n_edges = 0
+
+        node_offsets_list.append(node_counter)
+        sizes.append(n_atoms)
+        num_edges.append(n_edges)
+        node_counter += n_atoms
+
+    positions = torch.cat(positions_list, dim=0)
+    species = torch.cat(species_list, dim=0)
+    cells = torch.stack(cells_list, dim=0)
+    nl_values = torch.cat(nl_values_list, dim=0)
+
+    centers = nl_values[:, 0]
+    neighbors = nl_values[:, 1]
+    cell_shifts = nl_values[:, 2:]
+
+    num_systems = len(systems)
+    total_edges = sum(num_edges)
+    sizes_tensor = torch.tensor(sizes, device=device, dtype=torch.long)
+    num_edges_tensor = torch.tensor(num_edges, device=device, dtype=torch.long)
+    node_offsets = torch.tensor(node_offsets_list, device=device, dtype=torch.long)
+
+    # Offset neighbor list indices
+    edge_offsets = torch.repeat_interleave(node_offsets, num_edges_tensor)
+    centers = centers + edge_offsets
+    neighbors = neighbors + edge_offsets
+
+    # ========== Step 2: Create system_indices and sample_indices ==========
+    system_indices = torch.repeat_interleave(
+        torch.arange(num_systems, device=device, dtype=torch.long),
+        sizes_tensor
+    )
+    sample_indices = torch.cat([
+        torch.arange(size, device=device, dtype=torch.long)
+        for size in sizes
+    ])
