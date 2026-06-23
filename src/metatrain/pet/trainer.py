@@ -428,11 +428,24 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 model.parameters(), lr=effective_lr
             )
 
-        if self.optimizer_state_dict is not None and not restart_lr:
+        # Load optimizer state dict (preserves momentum buffers even when changing LR)
+        # The optimizer state (momentum, adaptive per-parameter LR info) is valuable
+        # regardless of whether we're using a new base learning rate
+        if self.optimizer_state_dict is not None:
             # try to load the optimizer state dict, but this is only possible
             # if there are no new targets in the model (new parameters)
             if not (model.module if is_distributed else model).has_new_targets:
                 optimizer.load_state_dict(self.optimizer_state_dict)
+
+                # If using restart_lr, override the LR in param_groups after loading
+                # (load_state_dict restores the old LR, but we want the new one)
+                if restart_lr:
+                    for param_group in optimizer.param_groups:
+                        param_group['lr'] = effective_lr
+                    logging.info(
+                        f"Loaded optimizer state (momentum buffers) from checkpoint "
+                        f"and set LR to {effective_lr}"
+                    )
 
         # Create a learning rate scheduler
         # Determine the restart epoch for scheduler calculation
