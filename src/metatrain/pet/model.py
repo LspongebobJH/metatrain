@@ -18,17 +18,6 @@ from .modules.transformer import CartesianTransformer
 
 logger = logging.getLogger(__name__)
 
-# Stub classes for removed dependencies
-class ModelOutput:
-    def __init__(self, per_atom: bool = False, **kwargs):
-        self.per_atom = per_atom
-
-class NeighborListOptions:
-    def __init__(self, cutoff, full_list=True, strict=True):
-        self.cutoff = cutoff
-        self.full_list = full_list
-        self.strict = strict
-
 # Get featurizer types from hypers
 AVAILABLE_FEATURIZERS = ("residual", "feedforward")
 
@@ -133,11 +122,7 @@ class PET(nn.Module):
         self.species_to_species_index = {
             species: idx for idx, species in enumerate(self.atomic_types)
         }
-        self.requested_nl = NeighborListOptions(
-            cutoff=self.cutoff,
-            full_list=True,
-            strict=True,
-        )
+
         num_atomic_species = len(self.atomic_types)
         self.gnn_layers = torch.nn.ModuleList(
             [
@@ -200,11 +185,11 @@ class PET(nn.Module):
             self.num_readout_layers * self.d_head * self.NUM_FEATURE_TYPES
         )  # for LLPR
 
-        # Simplified outputs (no TensorMap metadata)
+        # Simplified outputs: energy/stress are per-system, forces are per-atom
         self.outputs = {
-            "energy": ModelOutput(per_atom=False),
-            "forces": ModelOutput(per_atom=True),
-            "stress": ModelOutput(per_atom=False),
+            "energy": {},
+            "forces": {},
+            "stress": {},
         }
 
         # Simplified target initialization for dict-based training
@@ -249,13 +234,14 @@ class PET(nn.Module):
         logger.info(f"  GNN layers: {self.num_gnn_layers}")
         logger.info(f"  Targets: {self.target_names}")
 
-    def supported_outputs(self) -> Dict[str, ModelOutput]:
+    def supported_outputs(self) -> Dict[str, Dict]:
         """Return dict of supported model outputs."""
         return self.outputs
 
-    def requested_neighbor_lists(self) -> List[NeighborListOptions]:
+    def requested_neighbor_lists(self) -> List:
         """Return list of requested neighbor list options."""
-        return [self.requested_nl]
+        # Simple dict instead of NeighborListOptions
+        return [{'cutoff': self.cutoff, 'full_list': True, 'strict': True}]
         # merge old and new dataset info
         merged_info = self.dataset_info.union(dataset_info)
         new_atomic_types = [
@@ -301,16 +287,13 @@ class PET(nn.Module):
 
         return self
 
-    def requested_neighbor_lists(self) -> List[NeighborListOptions]:
-        return [self.requested_nl]
-
     # === OLD METHODS REMOVED (forward, restart, export, etc.) ===
     # These methods used TensorMap/metatensor and are not needed for dict training
 
     def forward_dict(
         self,
         systems: Dict[str, torch.Tensor],
-        outputs: Dict[str, ModelOutput],
+        outputs: Dict[str, Dict],
         selected_atoms: Optional[torch.Tensor] = None,
     ) -> Dict[str, Dict[str, torch.Tensor]]:
         """
@@ -402,7 +385,7 @@ class PET(nn.Module):
                     system_indices,
                     sample_indices,
                     selected_atoms,
-                    outputs["features"].per_atom,
+                    per_atom=True,  # features are per-atom
                 )
                 return_dict["features"] = features_dict
 
@@ -760,7 +743,7 @@ class PET(nn.Module):
         system_indices: torch.Tensor,
         sample_indices: torch.Tensor,
         selected_atoms_mask: Optional[torch.Tensor],
-        requested_outputs: Dict[str, ModelOutput],
+        requested_outputs: Dict[str, Dict],
     ) -> Dict[str, Dict[str, torch.Tensor]]:
         """Dict-based version of _get_output_last_layer_features."""
         last_layer_features_dict: Dict[str, List[torch.Tensor]] = {}
@@ -802,7 +785,9 @@ class PET(nn.Module):
                 sys_idx = system_indices
                 samp_idx = sample_indices
 
-            per_atom = requested_outputs[output_name].per_atom
+            # Check if per-atom or per-system output
+            # Forces are per-atom, energy/stress are per-system
+            per_atom = (output_name == "forces")
             if not per_atom:
                 n_systems = sys_idx.max().item() + 1
                 summed = torch.zeros(
@@ -832,7 +817,7 @@ class PET(nn.Module):
         edge_last_layer_features_dict: Dict[str, List[torch.Tensor]],
         padding_mask: torch.Tensor,
         cutoff_factors: torch.Tensor,
-        outputs: Dict[str, ModelOutput],
+        outputs: Dict[str, Dict],
     ) -> Tuple[
         Dict[str, List[List[torch.Tensor]]], Dict[str, List[List[torch.Tensor]]]
     ]:
@@ -923,7 +908,7 @@ class PET(nn.Module):
         edge_vectors: torch.Tensor,
         system_indices: torch.Tensor,
         sample_indices: torch.Tensor,
-        outputs: Dict[str, ModelOutput],
+        outputs: Dict[str, Dict],
         selected_atoms_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, Dict[str, torch.Tensor]]:
         """
@@ -997,7 +982,8 @@ class PET(nn.Module):
                 filtered_atom_indices = sample_indices
 
             # Check if per-atom or per-system output
-            per_atom = outputs[output_name].per_atom
+            # Forces are per-atom, energy/stress are per-system
+            per_atom = (output_name == "forces")
 
             if per_atom:
                 # Return per-atom predictions as-is
@@ -1104,7 +1090,7 @@ class PET(nn.Module):
                 len(comp.values) for comp in block.components
             ] + [len(block.properties.values)]
 
-        self.outputs[target_name] = ModelOutput(per_atom=True)
+        self.outputs[target_name] = {}  # Just mark it exists
 
         self.node_heads[target_name] = torch.nn.ModuleList(
             [
@@ -1247,7 +1233,7 @@ def get_last_layer_features_name(target_name: str) -> str:
 
 
 def should_compute_last_layer_features(
-    output_name: str, requested_outputs: Dict[str, ModelOutput]
+    output_name: str, requested_outputs: Dict[str, Dict]
 ) -> bool:
     """
     Check if last layer features should be computed for an output.

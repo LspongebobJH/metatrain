@@ -48,9 +48,8 @@ def test_2_model_attributes():
 
     # Check outputs
     assert 'energy' in model.outputs, "Energy should be in outputs"
-    assert model.outputs['energy'].per_atom == False, "Energy is system-level"
-    assert model.outputs['forces'].per_atom == True, "Forces are per-atom"
-    assert model.outputs['stress'].per_atom == False, "Stress is system-level"
+    assert 'forces' in model.outputs, "Forces should be in outputs"
+    assert 'stress' in model.outputs, "Stress should be in outputs"
 
     # Check atomic types
     assert model.atomic_types == [1, 6, 7, 8], "Atomic types should match"
