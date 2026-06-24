@@ -185,29 +185,59 @@ class PET(nn.Module):
             self.num_readout_layers * self.d_head * self.NUM_FEATURE_TYPES
         )  # for LLPR
 
-        # Simplified outputs: energy/stress are per-system, forces are per-atom
+        # Simplified outputs
+        # Conservative mode: energy (per-system), forces (per-atom), stress (per-system)
+        # Non-conservative mode: non_conservative_forces (per-atom), non_conservative_stress (per-atom)
         self.outputs = {
             "energy": {},
             "forces": {},
             "stress": {},
+            "non_conservative_forces": {},
+            "non_conservative_stress": {},
         }
 
         # Simplified target initialization for dict-based training
+        # Only energy, non_conservative_forces, and non_conservative_stress need heads
+        # forces and stress are derived from energy via autograd
         self.target_names: List[str] = []
         if dataset_info and dataset_info.targets:
             for target_name, target_info in dataset_info.targets.items():
                 self.target_names.append(target_name)
-                # Simple output head for each target
-                if target_info.quantity == "energy":
-                    self.node_last_layers[target_name] = nn.Linear(
-                        self.last_layer_feature_size, 1
-                    )
-                elif target_info.quantity == "forces":
-                    # Forces computed via autograd
-                    pass
-                elif target_info.quantity == "stress":
-                    # Stress computed via autograd
-                    pass
+
+                # Create output heads for targets that need direct prediction
+                # Structure: ModuleList (one per readout layer) of ModuleDict (blocks)
+                # For simplicity, we use a single block named "default"
+                if target_name == "energy":
+                    # Energy: scalar output per atom
+                    out_size = 1
+                elif target_name == "non_conservative_forces":
+                    # Non-conservative forces: 3D vector per atom
+                    out_size = 3
+                elif target_name == "non_conservative_stress":
+                    # Non-conservative stress: 3x3 matrix = 9 components per atom
+                    out_size = 9
+                elif target_name in ("forces", "stress"):
+                    # Conservative forces/stress derived via autograd from energy
+                    continue
+                else:
+                    # Unknown target type - skip
+                    logger.warning(f"Unknown target type: {target_name}, skipping head creation")
+                    continue
+
+                # Create node and edge last layers
+                self.node_last_layers[target_name] = nn.ModuleList([
+                    nn.ModuleDict({
+                        "default": nn.Linear(self.d_head, out_size, bias=True)
+                    })
+                    for _ in range(self.num_readout_layers)
+                ])
+
+                self.edge_last_layers[target_name] = nn.ModuleList([
+                    nn.ModuleDict({
+                        "default": nn.Linear(self.d_head, out_size, bias=True)
+                    })
+                    for _ in range(self.num_readout_layers)
+                ])
 
         # Create species index mapping as a buffer (for device handling)
         species_index_tensor = torch.full((max(self.atomic_types) + 1,), -1, dtype=torch.long)
@@ -786,8 +816,9 @@ class PET(nn.Module):
                 samp_idx = sample_indices
 
             # Check if per-atom or per-system output
-            # Forces are per-atom, energy/stress are per-system
-            per_atom = (output_name == "forces")
+            # Forces and non-conservative outputs are per-atom
+            # Energy and stress are per-system (sum over atoms)
+            per_atom = output_name in ("forces", "non_conservative_forces", "non_conservative_stress")
             if not per_atom:
                 n_systems = sys_idx.max().item() + 1
                 summed = torch.zeros(
@@ -968,9 +999,27 @@ class PET(nn.Module):
             assert combined_predictions is not None
 
             # Handle special case: non_conservative_stress
+            # This requires symmetrization and volume normalization
             if output_name == "non_conservative_stress":
-                # TODO: Implement process_non_conservative_stress for dict format
-                pass
+                # combined_predictions shape: [n_atoms, 9] for 9 components of 3x3 matrix
+                # We need to determine num_properties from the shape
+                # For stress: typically 1 property, so output is [n_atoms, 9, 1]
+                if combined_predictions.dim() == 2:
+                    num_properties = 1
+                else:
+                    num_properties = combined_predictions.shape[-1] // 9
+
+                combined_predictions = process_non_conservative_stress(
+                    combined_predictions,
+                    batch_dict,
+                    system_indices,
+                    num_properties,
+                )
+                # Output shape: [n_atoms, 3, 3, num_properties]
+                # Flatten back to [n_atoms, 9*num_properties]
+                combined_predictions = combined_predictions.reshape(
+                    combined_predictions.shape[0], -1
+                )
 
             # Apply selected atoms mask if provided
             if selected_atoms_mask is not None:
@@ -982,8 +1031,9 @@ class PET(nn.Module):
                 filtered_atom_indices = sample_indices
 
             # Check if per-atom or per-system output
-            # Forces are per-atom, energy/stress are per-system
-            per_atom = (output_name == "forces")
+            # Forces and non-conservative outputs are per-atom
+            # Energy and stress are per-system (sum over atoms)
+            per_atom = output_name in ("forces", "non_conservative_forces", "non_conservative_stress")
 
             if per_atom:
                 # Return per-atom predictions as-is
@@ -1187,7 +1237,7 @@ class PET(nn.Module):
 
 def process_non_conservative_stress(
     tensor: torch.Tensor,
-    systems: Dict[str, torch.Tensor],
+    batch_dict: Dict[str, torch.Tensor],
     system_indices: torch.Tensor,
     num_properties: int,
 ) -> torch.Tensor:
@@ -1196,7 +1246,7 @@ def process_non_conservative_stress(
     to predict the non-conservative stress.
 
     :param tensor: Tensor of shape [n_atoms, 9 * num_properties].
-    :param systems: System dict containing batched structure info.
+    :param batch_dict: Batch dict containing 'cell' tensor [n_systems, 3, 3].
     :param system_indices: Tensor mapping each atom to its system index [n_atoms].
     :param num_properties: Number of properties in the tensor (e.g., 6 for stress).
     :return: Symmetrized tensor of shape [n_atoms, 3, 3, num_properties], divided by the
@@ -1205,9 +1255,11 @@ def process_non_conservative_stress(
     # Reshape to 3x3 matrix per atom
     tensor_as_three_by_three = tensor.reshape(-1, 3, 3, num_properties)
 
-    # Normalize by cell volume
-    volumes = torch.stack([torch.abs(torch.det(system.cell)) for system in systems])
-    # Zero volume can happen due to metatomic's convention of zero cell
+    # Normalize by cell volume from batch_dict
+    # cell shape: [n_systems, 3, 3]
+    cell = batch_dict["cell"]
+    volumes = torch.abs(torch.det(cell))  # [n_systems]
+    # Zero volume can happen due to convention of zero cell
     # vectors for non-periodic directions. The actual volume is +inf
     volumes[volumes == 0.0] = torch.inf
     volumes_by_atom = volumes[system_indices].unsqueeze(1).unsqueeze(2).unsqueeze(3)
