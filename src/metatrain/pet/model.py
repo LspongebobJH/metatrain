@@ -310,7 +310,8 @@ class PET(ModelInterface[ModelHypers]):
         systems: List[System],
         outputs: Dict[str, ModelOutput],
         selected_atoms: Optional[Labels] = None,
-    ) -> Dict[str, TensorMap]:
+        return_tensor_map: bool = True,  # For backward compatibility
+    ) -> Union[Dict[str, TensorMap], Dict[str, torch.Tensor]]:
         """
         Forward pass of the PET model.
 
