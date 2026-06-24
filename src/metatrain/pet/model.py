@@ -635,6 +635,158 @@ class PET(ModelInterface[ModelHypers]):
 
         return return_dict
 
+    def forward_dict(
+        self,
+        systems: Union[List[System], Dict[str, torch.Tensor]],
+        outputs: Dict[str, ModelOutput],
+        selected_atoms: Optional[torch.Tensor] = None,
+    ) -> Dict[str, Dict[str, torch.Tensor]]:
+        """
+        Forward pass that returns simple dicts instead of TensorMaps.
+
+        This is the simplified version that uses pure PyTorch throughout.
+
+        :param systems: Either List[System] or pre-batched dict from prepare_batch_full
+        :param outputs: Dict of requested outputs
+        :param selected_atoms: Optional boolean mask [n_atoms] for atom selection
+        :return: Dict mapping output names to prediction dicts
+        """
+        # If systems is already a dict (from prepare_batch_full), use it
+        if isinstance(systems, dict):
+            batch_dict = systems
+            device = batch_dict["edge_vectors"].device
+        else:
+            # Convert systems to batch
+            device = systems[0].device if hasattr(systems[0], 'device') else systems[0].positions.device
+
+            nl_options = self.requested_neighbor_lists()[0]
+
+            batch_dict = self.compatibility.systems_to_batch_compatible(
+                systems,
+                nl_options,
+                self.atomic_types,
+                self.species_to_species_index,
+                self.cutoff_function,
+                self.cutoff_width,
+                self.num_neighbors_adaptive,
+                self.adaptive_cutoff_method,
+            )
+
+        # Unpack batch dict
+        element_indices_nodes = batch_dict["element_indices_nodes"]
+        element_indices_neighbors = batch_dict["element_indices_neighbors"]
+        edge_vectors = batch_dict["edge_vectors"]
+        edge_distances = batch_dict["edge_distances"]
+        padding_mask = batch_dict["nef_mask"]
+        reverse_neighbor_index = batch_dict["reverse_neighbor_index"]
+        cutoff_factors = batch_dict["cutoff_factors"]
+        system_indices = batch_dict["system_indices"]
+        sample_indices = batch_dict["sample_indices"]
+
+        return_dict: Dict[str, Dict[str, torch.Tensor]] = {}
+
+        # Move labels to device if needed
+        if self.single_label.values.device != device:
+            self._move_labels_to_device(device)
+
+        # Check if we need manual attention for double backward
+        use_manual_attention = edge_vectors.requires_grad and self.training
+
+        # **Stage 1: Calculate Features**
+        with torch.profiler.record_function("PET::_calculate_features"):
+            featurizer_inputs: Dict[str, torch.Tensor] = dict(
+                element_indices_nodes=element_indices_nodes,
+                element_indices_neighbors=element_indices_neighbors,
+                edge_vectors=edge_vectors,
+                edge_distances=edge_distances,
+                reverse_neighbor_index=reverse_neighbor_index,
+                padding_mask=padding_mask,
+                cutoff_factors=cutoff_factors,
+            )
+            node_features_list, edge_features_list = self._calculate_features(
+                featurizer_inputs,
+                use_manual_attention=use_manual_attention,
+            )
+
+            # Long-range features if enabled
+            if self.long_range:
+                if isinstance(systems, dict):
+                    raise NotImplementedError("Long-range with dict input not yet supported")
+                long_range_features = self._calculate_long_range_features(
+                    systems, node_features_list, edge_distances, padding_mask
+                )
+                for i in range(self.num_readout_layers):
+                    node_features_list[i] = (
+                        node_features_list[i] + long_range_features
+                    ) * 0.5**0.5
+
+        # **Stage 2: Intermediate Features (if requested)**
+        with torch.profiler.record_function("PET::_get_output_features"):
+            if "features" in outputs:
+                features_dict = self._get_output_features_dict(
+                    node_features_list,
+                    edge_features_list,
+                    cutoff_factors,
+                    system_indices,
+                    sample_indices,
+                    selected_atoms,
+                    outputs["features"].per_atom,
+                )
+                return_dict["features"] = features_dict
+
+        # **Stage 3: Last Layer Features**
+        with torch.profiler.record_function("PET::_calculate_last_layer_features"):
+            node_last_layer_features_dict, edge_last_layer_features_dict = (
+                self._calculate_last_layer_features(
+                    node_features_list,
+                    edge_features_list,
+                )
+            )
+            last_layer_features_dict = self._get_output_last_layer_features_dict(
+                node_last_layer_features_dict,
+                edge_last_layer_features_dict,
+                cutoff_factors,
+                system_indices,
+                sample_indices,
+                selected_atoms,
+                outputs,
+            )
+
+            for k, v in last_layer_features_dict.items():
+                return_dict[k] = v
+
+        # **Stage 4: Atomic Predictions**
+        with torch.profiler.record_function("PET::_calculate_atomic_predictions"):
+            node_atomic_predictions_dict, edge_atomic_predictions_dict = (
+                self._calculate_atomic_predictions(
+                    node_last_layer_features_dict,
+                    edge_last_layer_features_dict,
+                    padding_mask,
+                    cutoff_factors,
+                    outputs,
+                )
+            )
+            atomic_predictions_dict = self._get_output_atomic_predictions_dict(
+                node_atomic_predictions_dict,
+                edge_atomic_predictions_dict,
+                edge_vectors,
+                system_indices,
+                sample_indices,
+                outputs,
+                selected_atoms,
+            )
+
+            for k, v in atomic_predictions_dict.items():
+                return_dict[k] = v
+
+        # **Post-processing (Evaluation Only)**
+        # TODO: Implement scaler and additive models for dict format
+        # For now, skip post-processing in dict mode
+        if not self.training:
+            pass  # Will implement scaler/additive for dicts later
+
+        return return_dict
+
     def _calculate_features(
         self, inputs: Dict[str, torch.Tensor], use_manual_attention: bool
     ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
