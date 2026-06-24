@@ -33,7 +33,6 @@ from metatrain.utils.sum_over_atoms import sum_over_atoms
 from . import checkpoints
 from .documentation import ModelHypers
 from .modules.finetuning import apply_finetuning_strategy
-from .modules.structures import systems_to_batch
 from .modules.compatibility import systems_to_batch_compatible, unpack_batch_dict
 from .modules.transformer import CartesianTransformer
 
