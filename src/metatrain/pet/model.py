@@ -313,6 +313,19 @@ class PET(ModelInterface[ModelHypers]):
         return_tensor_map: bool = True,  # For backward compatibility
     ) -> Union[Dict[str, TensorMap], Dict[str, torch.Tensor]]:
         """
+        Forward pass of the PET model (DEPRECATED - use forward_dict instead).
+
+        .. deprecated:: refactor
+            This method uses metatensor.TensorMap and will be removed in a future version.
+            Use :meth:`forward_dict` instead for pure PyTorch tensor operations.
+
+        For new code, use::
+
+            from metatrain.pet.modules.simple_structures import prepare_batch_full
+
+            batch = prepare_batch_full(systems, model=model, cutoff_radius=5.0)
+            predictions = model.forward_dict(batch, output_list=["energy", "forces"])
+
         Forward pass of the PET model.
 
         The forward pass processes atomic systems through multiple stages to produce
@@ -422,6 +435,15 @@ class PET(ModelInterface[ModelHypers]):
             predictions (depending on the ModelOutput configuration) with appropriate
             metatensor metadata (samples, components, properties).
         """
+        # Emit deprecation warning
+        warnings.warn(
+            "forward() with TensorMap outputs is deprecated. "
+            "Use forward_dict() for pure PyTorch operations. "
+            "See DICT_TRAINING_GUIDE.md for migration instructions.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
         device = systems[0].device
         return_dict: Dict[str, TensorMap] = {}
         nl_options = self.requested_neighbor_lists()[0]
