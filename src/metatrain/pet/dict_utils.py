@@ -5,7 +5,7 @@ Dict-based evaluation utilities to replace TensorMap-based evaluate_model.
 from typing import Dict, List, Optional
 import torch
 
-from metatrain.utils.data import TargetInfo
+from .minimal_utils import TargetInfo
 
 
 def evaluate_model_dict(

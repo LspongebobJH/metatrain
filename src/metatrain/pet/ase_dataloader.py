@@ -8,10 +8,11 @@ dict-based dataloader that works directly with PyTorch tensors.
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 import torch
+from torch.utils.data import Dataset
 from ase import Atoms
 from ase.db import connect
 
-from metatrain.utils.data import Dataset, DatasetInfo, TargetInfo
+from .minimal_utils import DatasetInfo, TargetInfo
 
 
 class SimpleSystem:

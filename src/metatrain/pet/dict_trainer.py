@@ -20,9 +20,9 @@ import torch
 from torch.utils.data import DataLoader
 from torch.optim.lr_scheduler import LambdaLR
 
-from metatrain.utils.data import TargetInfo
-from metatrain.pet.modules.simple_structures import prepare_batch_full
-from metatrain.pet.dict_trainer_utils import (
+from .minimal_utils import TargetInfo
+from .modules.simple_structures import prepare_batch_full
+from .dict_trainer_utils import (
     evaluate_model_dict,
     compute_loss_dict,
     RMSEAccumulatorDict,
