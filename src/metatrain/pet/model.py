@@ -34,6 +34,7 @@ from . import checkpoints
 from .documentation import ModelHypers
 from .modules.finetuning import apply_finetuning_strategy
 from .modules.structures import systems_to_batch
+from .modules.compatibility import systems_to_batch_compatible, unpack_batch_dict
 from .modules.transformer import CartesianTransformer
 
 
@@ -429,6 +430,19 @@ class PET(ModelInterface[ModelHypers]):
 
         with torch.profiler.record_function("PET::systems_to_batch"):
             # **Stage 0: Input Preparation**
+            # Use compatibility wrapper that works with both old and new formats
+            batch_dict = systems_to_batch_compatible(
+                systems,
+                nl_options,
+                self.atomic_types,
+                self.species_to_species_index,
+                self.cutoff_function,
+                self.cutoff_width,
+                self.num_neighbors_adaptive,
+                self.adaptive_cutoff_method,
+            )
+
+            # Unpack for backward compatibility (can be removed later)
             (
                 element_indices_nodes,
                 element_indices_neighbors,
@@ -441,16 +455,7 @@ class PET(ModelInterface[ModelHypers]):
                 sample_labels,
                 species,
                 atomic_cutoffs_stats,
-            ) = systems_to_batch(
-                systems,
-                nl_options,
-                self.atomic_types,
-                self.species_to_species_index,
-                self.cutoff_function,
-                self.cutoff_width,
-                self.num_neighbors_adaptive,
-                self.adaptive_cutoff_method,
-            )
+            ) = unpack_batch_dict(batch_dict)
 
         if "mtt::aux::cutoff_stats" in outputs:
             with torch.profiler.record_function("PET::_get_cutoff_stats"):
