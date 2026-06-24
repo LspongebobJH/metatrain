@@ -837,6 +837,47 @@ class PET(ModelInterface[ModelHypers]):
             tmap = mts.mean_over_samples(tmap, sample_names=["atom"])
         return tmap
 
+    def _get_cutoff_stats_dict(
+        self,
+        atomic_cutoffs: torch.Tensor,
+        padding_mask: torch.Tensor,
+        system_indices: torch.Tensor,
+        sample_indices: torch.Tensor,
+        selected_atoms_mask: Optional[torch.Tensor],
+        per_atom: bool,
+    ) -> Dict[str, torch.Tensor]:
+        """Dict-based version of _get_cutoff_stats."""
+        num_neighbors = padding_mask.sum(dim=-1).to(atomic_cutoffs.dtype)
+        values = torch.stack([atomic_cutoffs, num_neighbors], dim=-1)  # [n_atoms, 2]
+
+        if selected_atoms_mask is not None:
+            values = values[selected_atoms_mask]
+            system_indices = system_indices[selected_atoms_mask]
+            sample_indices = sample_indices[selected_atoms_mask]
+
+        if not per_atom:
+            # Mean over atoms within each system
+            n_systems = system_indices.max().item() + 1
+            summed = torch.zeros(n_systems, 2, dtype=values.dtype, device=values.device)
+            counts = torch.zeros(n_systems, dtype=torch.long, device=values.device)
+
+            for i in range(n_systems):
+                mask = system_indices == i
+                if mask.any():
+                    summed[i] = values[mask].sum(dim=0)
+                    counts[i] = mask.sum()
+
+            values = summed / counts.unsqueeze(1).clamp(min=1).float()
+            system_indices = torch.arange(n_systems, device=values.device, dtype=torch.long)
+            sample_indices = torch.zeros_like(system_indices)
+
+        return {
+            "values": values,
+            "system_indices": system_indices,
+            "atom_indices": sample_indices,
+            "per_atom": per_atom,
+        }
+
     def _get_output_features(
         self,
         node_features_list: List[torch.Tensor],
@@ -1225,6 +1266,124 @@ class PET(ModelInterface[ModelHypers]):
                 )
 
         return atomic_predictions_tmap_dict
+
+    def _get_output_atomic_predictions_dict(
+        self,
+        node_atomic_predictions_dict: Dict[str, List[List[torch.Tensor]]],
+        edge_atomic_predictions_dict: Dict[str, List[List[torch.Tensor]]],
+        edge_vectors: torch.Tensor,
+        system_indices: torch.Tensor,
+        sample_indices: torch.Tensor,
+        outputs: Dict[str, ModelOutput],
+        selected_atoms_mask: Optional[torch.Tensor] = None,
+    ) -> Dict[str, Dict[str, torch.Tensor]]:
+        """
+        Dict-based version of _get_output_atomic_predictions.
+
+        Returns predictions as simple dicts instead of TensorMaps.
+
+        :return: Dictionary mapping output names to prediction dicts:
+            {
+                "energy": {
+                    "values": torch.Tensor,  # [n_atoms, ...] or [n_systems]
+                    "system_indices": torch.Tensor,  # [n_atoms]
+                    "atom_indices": torch.Tensor,  # [n_atoms]
+                    "per_atom": bool,
+                },
+                ...
+            }
+        """
+        from metatrain.utils.sum_over_atoms import sum_over_atoms_tensor
+
+        atomic_predictions_dict_output: Dict[str, Dict[str, torch.Tensor]] = {}
+
+        for output_name in self.target_names:
+            if output_name not in outputs:
+                continue
+
+            # Accumulate predictions from all layers and blocks
+            # For most cases, there's only one block (all atoms treated the same)
+            # For atomic_basis targets, there are multiple blocks (one per atom type)
+
+            node_preds_blocks = node_atomic_predictions_dict[output_name]
+            edge_preds_blocks = edge_atomic_predictions_dict[output_name]
+
+            # Sum over all layers
+            combined_predictions = None
+            for layer_idx in range(len(node_preds_blocks)):
+                node_layer = node_preds_blocks[layer_idx]
+                edge_layer = edge_preds_blocks[layer_idx]
+
+                # For now, assume single block (most common case)
+                # TODO: Handle multi-block case for atomic_basis
+                if len(node_layer) > 1:
+                    raise NotImplementedError(
+                        "Multi-block outputs (atomic_basis) not yet supported in dict mode"
+                    )
+
+                node_pred = node_layer[0]  # [n_atoms, ...]
+                edge_pred = edge_layer[0]  # [n_atoms, ...]
+
+                layer_pred = node_pred + edge_pred
+
+                if combined_predictions is None:
+                    combined_predictions = layer_pred
+                else:
+                    combined_predictions = combined_predictions + layer_pred
+
+            assert combined_predictions is not None
+
+            # Handle special case: non_conservative_stress
+            if output_name == "non_conservative_stress":
+                # TODO: Implement process_non_conservative_stress for dict format
+                pass
+
+            # Apply selected atoms mask if provided
+            if selected_atoms_mask is not None:
+                combined_predictions = combined_predictions[selected_atoms_mask]
+                filtered_system_indices = system_indices[selected_atoms_mask]
+                filtered_atom_indices = sample_indices[selected_atoms_mask]
+            else:
+                filtered_system_indices = system_indices
+                filtered_atom_indices = sample_indices
+
+            # Check if per-atom or per-system output
+            per_atom = outputs[output_name].per_atom
+
+            if per_atom:
+                # Return per-atom predictions as-is
+                values = combined_predictions
+            else:
+                # Sum over atoms to get per-system predictions
+                # Group by system_indices and sum
+                n_systems = system_indices.max().item() + 1
+                output_shape = list(combined_predictions.shape[1:])
+                summed = torch.zeros(
+                    [n_systems] + output_shape,
+                    dtype=combined_predictions.dtype,
+                    device=combined_predictions.device,
+                )
+
+                for i in range(n_systems):
+                    mask = filtered_system_indices == i
+                    if mask.any():
+                        summed[i] = combined_predictions[mask].sum(dim=0)
+
+                values = summed
+                # For per-system, indices are just system IDs
+                filtered_system_indices = torch.arange(
+                    n_systems, device=values.device, dtype=torch.long
+                )
+                filtered_atom_indices = torch.zeros_like(filtered_system_indices)
+
+            atomic_predictions_dict_output[output_name] = {
+                "values": values,
+                "system_indices": filtered_system_indices,
+                "atom_indices": filtered_atom_indices,
+                "per_atom": per_atom,
+            }
+
+        return atomic_predictions_dict_output
 
     @classmethod
     def load_checkpoint(
