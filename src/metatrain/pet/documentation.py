@@ -71,10 +71,11 @@ from typing import Literal, Optional
 from typing_extensions import TypedDict
 
 from metatrain.pet.modules.finetuning import FinetuneHypers, NoFinetuneHypers
+
+# TrainerHypers still uses these stubs, but dict_trainer doesn't use TrainerHypers
+# These are only kept for documentation purposes
 from metatrain.pet.minimal_utils import (
     FixedCompositionWeights,
-    init_with_defaults,
-    LongRangeHypers,
     LossSpecification,
     FixedScalerWeights,
 )
@@ -162,10 +163,9 @@ class ModelHypers(TypedDict):
     Additionally, the feedforward version uses bidirectional features flow during the
     message passing iterations, that favors features flowing from atom ``i`` to atom
     ``j`` to be not equal to the features flowing from atom ``j`` to atom ``i``."""
-    zbl: bool = False
-    """Use ZBL potential for short-range repulsion"""
-    long_range: LongRangeHypers = init_with_defaults(LongRangeHypers)
-    """Long-range Coulomb interactions parameters."""
+    # Removed fields (not supported in simplified dict-based model):
+    # - zbl: ZBL potential removed
+    # - long_range: Long-range interactions removed
 
 
 class TrainerHypers(TypedDict):

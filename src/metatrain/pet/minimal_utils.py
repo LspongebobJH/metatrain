@@ -125,30 +125,24 @@ def get_logger(name: str) -> SimpleLogger:
     return SimpleLogger(name)
 
 
-# ========== Stub Types for Documentation ==========
-# These are minimal stubs for types used in documentation.py
-# They're not fully functional but allow imports to work
+# ========== Stub Types for Documentation ONLY ==========
+# These stubs are ONLY used in documentation.py TrainerHypers type hints
+# They are NOT used by the actual training/inference code (dict_trainer doesn't use TrainerHypers)
+# Only kept to prevent import errors in documentation.py
 
+# Used in TrainerHypers.atomic_baseline (composition model removed from dict_trainer)
 class FixedCompositionWeights:
-    """Stub for removed additive model weights."""
+    """Stub: composition baselines removed (dict_trainer doesn't use them)."""
     pass
 
 
+# Used in TrainerHypers.fixed_scaling_weights (old scaler removed)
 class FixedScalerWeights:
-    """Stub for removed scaler weights."""
+    """Stub: scaler weights removed (dict_trainer has its own ScalerDict)."""
     pass
 
 
-class LongRangeHypers:
-    """Stub for removed long-range hyperparameters."""
-    pass
-
-
+# Used in TrainerHypers.loss (old loss system removed)
 class LossSpecification:
-    """Stub for removed loss specification."""
+    """Stub: old loss specification removed (dict_trainer uses simple MSE/MAE)."""
     pass
-
-
-def init_with_defaults(cls):
-    """Stub decorator that was used for initializing with defaults."""
-    return cls
