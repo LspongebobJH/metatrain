@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ._version import __version__  # noqa: F401
 from . import pet
-from .pet import PET, Trainer
+from .pet import PET
 
 
 PACKAGE_ROOT = Path(__file__).parent.resolve()
@@ -20,7 +20,6 @@ RANDOM_SEED = secrets.randbelow(2**32)
 
 __all__ = [
     "PET",
-    "Trainer",
     "pet",
     "__version__",
     "PACKAGE_ROOT",

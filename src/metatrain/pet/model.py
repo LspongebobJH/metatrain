@@ -20,8 +20,8 @@ logger = logging.getLogger(__name__)
 
 # Stub classes for removed dependencies
 class ModelOutput:
-    def __init__(self, **kwargs):
-        self.per_atom = kwargs.get('per_atom', False)
+    def __init__(self, per_atom: bool = False, **kwargs):
+        self.per_atom = per_atom
 
 class NeighborListOptions:
     def __init__(self, cutoff, full_list=True, strict=True):
@@ -53,13 +53,51 @@ class PET(nn.Module):
     ) -> None:
         super().__init__()
 
-        # Parse hypers
+        # Parse hypers - ModelHypers is a TypedDict so it's just a dict
         if isinstance(hypers, dict):
-            self.hypers = ModelHypers(**hypers)
-        elif isinstance(hypers, ModelHypers):
-            self.hypers = hypers
+            # Fill in defaults from ModelHypers
+            from .documentation import ModelHypers as HypersDefaults
+            self.hypers = type('Hypers', (), {})()  # Simple namespace
+            # Set all fields from hypers dict
+            for key, value in hypers.items():
+                setattr(self.hypers, key, value)
+            # Set defaults for missing fields (basic ones)
+            if not hasattr(self.hypers, 'cutoff_radius'):
+                self.hypers.cutoff_radius = 5.0
+            if not hasattr(self.hypers, 'd_pet'):
+                self.hypers.d_pet = 128
+            if not hasattr(self.hypers, 'd_node'):
+                self.hypers.d_node = 128
+            if not hasattr(self.hypers, 'd_head'):
+                self.hypers.d_head = 64
+            if not hasattr(self.hypers, 'd_feedforward'):
+                self.hypers.d_feedforward = 512
+            if not hasattr(self.hypers, 'num_heads'):
+                self.hypers.num_heads = 4
+            if not hasattr(self.hypers, 'num_gnn_layers'):
+                self.hypers.num_gnn_layers = 2
+            if not hasattr(self.hypers, 'num_attention_layers'):
+                self.hypers.num_attention_layers = 2
+            if not hasattr(self.hypers, 'cutoff_function'):
+                self.hypers.cutoff_function = 'ShiftedCosine'
+            if not hasattr(self.hypers, 'cutoff_width'):
+                self.hypers.cutoff_width = 0.5
+            if not hasattr(self.hypers, 'num_neighbors_adaptive'):
+                self.hypers.num_neighbors_adaptive = None
+            if not hasattr(self.hypers, 'adaptive_cutoff_method'):
+                self.hypers.adaptive_cutoff_method = 'average'
+            if not hasattr(self.hypers, 'normalization'):
+                self.hypers.normalization = 'LayerNorm'
+            if not hasattr(self.hypers, 'activation'):
+                self.hypers.activation = 'SiLU'
+            if not hasattr(self.hypers, 'attention_temperature'):
+                self.hypers.attention_temperature = 1.0
+            if not hasattr(self.hypers, 'transformer_type'):
+                self.hypers.transformer_type = 'PostLN'
+            if not hasattr(self.hypers, 'featurizer_type'):
+                self.hypers.featurizer_type = 'residual'
         else:
-            self.hypers = ModelHypers(**dict(hypers))
+            self.hypers = hypers
 
         # Set default dataset_info if not provided
         if dataset_info is None:
@@ -211,9 +249,6 @@ class PET(nn.Module):
         logger.info(f"  GNN layers: {self.num_gnn_layers}")
         logger.info(f"  Targets: {self.target_names}")
 
-        # Finetuning configuration
-        self.finetune_config: Dict[str, Any] = {}
-
     def supported_outputs(self) -> Dict[str, ModelOutput]:
         """Return dict of supported model outputs."""
         return self.outputs
@@ -274,7 +309,7 @@ class PET(nn.Module):
 
     def forward_dict(
         self,
-        systems: Union[List[System], Dict[str, torch.Tensor]],
+        systems: Dict[str, torch.Tensor],
         outputs: Dict[str, ModelOutput],
         selected_atoms: Optional[torch.Tensor] = None,
     ) -> Dict[str, Dict[str, torch.Tensor]]:
@@ -283,7 +318,7 @@ class PET(nn.Module):
 
         This is the simplified version that uses pure PyTorch throughout.
 
-        :param systems: Either List[System] or pre-batched dict from prepare_batch_full
+        :param systems: Pre-batched dict from prepare_batch_full
         :param outputs: Dict of requested outputs
         :param selected_atoms: Optional boolean mask [n_atoms] for atom selection
         :return: Dict mapping output names to prediction dicts
@@ -562,7 +597,7 @@ class PET(nn.Module):
 
     def _calculate_long_range_features(
         self,
-        systems: List[System],
+        systems: Dict[str, torch.Tensor],
         node_features_list: List[torch.Tensor],
         edge_distances: torch.Tensor,
         padding_mask: torch.Tensor,
@@ -571,7 +606,7 @@ class PET(nn.Module):
         Calculate long-range electrostatic features using Ewald summation.
         Forces use_ewald=True during training for stability.
 
-        :param systems: List of `metatomic.torch.System` objects to process.
+        :param systems: System dict containing batched structure info.
         :param node_features_list: List of node feature tensors from each GNN layer.
         :param edge_distances: Tensor of edge distances [n_atoms, max_num_neighbors].
         :param padding_mask: Boolean mask indicating real vs padded neighbors
@@ -592,39 +627,6 @@ class PET(nn.Module):
             systems, short_range_features, flattened_lengths
         )
         return long_range_features
-
-    def _get_cutoff_stats(
-        self,
-        atomic_cutoffs: torch.Tensor,
-        padding_mask: torch.Tensor,
-        sample_labels: Labels,
-        selected_atoms: Optional[Labels],
-        per_atom: bool,
-    ) -> TensorMap:
-        # padding_mask is True for real edges, False for padding, shape
-        # (num_nodes, max_edges_per_node).
-        num_neighbors = padding_mask.sum(dim=-1).to(atomic_cutoffs.dtype)
-        values = torch.stack([atomic_cutoffs, num_neighbors], dim=-1)
-        tmap = TensorMap(
-            keys=self.single_label,
-            blocks=[
-                TensorBlock(
-                    values=values,
-                    samples=sample_labels,
-                    components=[],
-                    properties=Labels(
-                        names=["property"],
-                        values=torch.tensor([[0], [1]], device=values.device),
-                        assume_unique=True,
-                    ),
-                )
-            ],
-        )
-        if selected_atoms is not None:
-            tmap = mts.slice(tmap, axis="samples", selection=selected_atoms)
-        if not per_atom:
-            tmap = mts.mean_over_samples(tmap, sample_names=["atom"])
-        return tmap
 
     def _get_cutoff_stats_dict(
         self,
@@ -666,64 +668,6 @@ class PET(nn.Module):
             "atom_indices": sample_indices,
             "per_atom": per_atom,
         }
-
-    def _get_output_features(
-        self,
-        node_features_list: List[torch.Tensor],
-        edge_features_list: List[torch.Tensor],
-        cutoff_factors: torch.Tensor,
-        selected_atoms: Optional[Labels],
-        sample_labels: Labels,
-        requested_outputs: Dict[str, ModelOutput],
-    ) -> Dict[str, TensorMap]:
-        """
-        Concatenate node and edge features from all layers into intermediate
-        feature representations. Edge features are summed with cutoff weighting.
-
-        :param node_features_list: List of node feature tensors from each GNN layer.
-        :param edge_features_list: List of edge feature tensors from each GNN layer.
-        :param cutoff_factors: Tensor of cutoff factors for edge distances
-            [n_atoms, max_num_neighbors].
-        :param selected_atoms: Optional Labels specifying a subset of atoms to include.
-        :param sample_labels: Labels for all atoms in the batch [n_atoms, 2].
-        :param requested_outputs: Dictionary of requested outputs.
-        :return: Dictionary mapping "features" to a TensorMap of intermediate
-            representations, either per-atom or summed over atoms.
-        """
-        features_dict: Dict[str, TensorMap] = {}
-        node_features = torch.cat(node_features_list, dim=1)
-        edge_features = torch.cat(edge_features_list, dim=2)
-        edge_features = (edge_features * cutoff_factors[:, :, None]).sum(dim=1)
-        features = torch.cat([node_features, edge_features], dim=1)
-
-        feature_tmap = TensorMap(
-            keys=self.single_label,
-            blocks=[
-                TensorBlock(
-                    values=features,
-                    samples=sample_labels,
-                    components=[],
-                    properties=Labels(
-                        names=["feature"],
-                        values=torch.arange(
-                            features.shape[-1], device=features.device
-                        ).reshape(-1, 1),
-                        assume_unique=True,
-                    ),
-                )
-            ],
-        )
-        if selected_atoms is not None:
-            feature_tmap = mts.slice(
-                feature_tmap,
-                axis="samples",
-                selection=selected_atoms,
-            )
-        if requested_outputs["features"].per_atom:
-            features_dict["features"] = feature_tmap
-        else:
-            features_dict["features"] = sum_over_atoms(feature_tmap)
-        return features_dict
 
     def _get_output_features_dict(
         self,
@@ -807,95 +751,6 @@ class PET(nn.Module):
                 )
 
         return node_last_layer_features_dict, edge_last_layer_features_dict
-
-    def _get_output_last_layer_features(
-        self,
-        node_last_layer_features_dict: Dict[str, List[torch.Tensor]],
-        edge_last_layer_features_dict: Dict[str, List[torch.Tensor]],
-        cutoff_factors: torch.Tensor,
-        selected_atoms: Optional[Labels],
-        sample_labels: Labels,
-        requested_outputs: Dict[str, ModelOutput],
-    ) -> Dict[str, TensorMap]:
-        """
-        Combine node and edge last layer features for requested last layer
-        features output. Edge features are summed with cutoff weighting.
-
-        :param node_last_layer_features_dict: Dictionary mapping output names to
-            lists of node last layer features.
-        :param edge_last_layer_features_dict: Dictionary mapping output names to
-            lists of edge last layer features.
-        :param cutoff_factors: Tensor of cutoff factors for edge distances
-            [n_atoms, max_num_neighbors].
-        :param selected_atoms: Optional Labels specifying a subset of atoms to include.
-        :param sample_labels: Labels for all atoms in the batch [n_atoms, 2].
-        :param requested_outputs: Dictionary of requested outputs.
-        :return: Dictionary mapping requested last layer features output names
-            to TensorMaps of last layer features, either per-atom or summed over atoms.
-        """
-        last_layer_features_dict: Dict[str, List[torch.Tensor]] = {}
-        last_layer_features_outputs: Dict[str, TensorMap] = {}
-        for output_name in node_last_layer_features_dict.keys():
-            if not should_compute_last_layer_features(output_name, requested_outputs):
-                continue
-            if output_name not in last_layer_features_dict:
-                last_layer_features_dict[output_name] = []
-            for i in range(len(node_last_layer_features_dict[output_name])):
-                node_last_layer_features = node_last_layer_features_dict[output_name][i]
-                edge_last_layer_features = edge_last_layer_features_dict[output_name][i]
-                edge_last_layer_features = (
-                    edge_last_layer_features * cutoff_factors[:, :, None]
-                ).sum(dim=1)
-                last_layer_features_dict[output_name].append(node_last_layer_features)
-                last_layer_features_dict[output_name].append(edge_last_layer_features)
-
-        for output_name in requested_outputs:
-            if not (
-                output_name.startswith("mtt::aux::")
-                and output_name.endswith("_last_layer_features")
-            ):
-                continue
-            base_name = output_name.replace("mtt::aux::", "").replace(
-                "_last_layer_features", ""
-            )
-            # the corresponding output could be base_name or mtt::base_name
-            if f"mtt::{base_name}" in last_layer_features_dict:
-                base_name = f"mtt::{base_name}"
-            last_layer_features_values = torch.cat(
-                last_layer_features_dict[base_name], dim=1
-            )
-            last_layer_feature_tmap = TensorMap(
-                keys=self.single_label,
-                blocks=[
-                    TensorBlock(
-                        values=last_layer_features_values,
-                        samples=sample_labels,
-                        components=[],
-                        properties=Labels(
-                            names=["feature"],
-                            values=torch.arange(
-                                last_layer_features_values.shape[-1],
-                                device=last_layer_features_values.device,
-                            ).reshape(-1, 1),
-                            assume_unique=True,
-                        ),
-                    )
-                ],
-            )
-            if selected_atoms is not None:
-                last_layer_feature_tmap = mts.slice(
-                    last_layer_feature_tmap,
-                    axis="samples",
-                    selection=selected_atoms,
-                )
-            last_layer_features_options = requested_outputs[output_name]
-            if last_layer_features_options.per_atom:
-                last_layer_features_outputs[output_name] = last_layer_feature_tmap
-            else:
-                last_layer_features_outputs[output_name] = sum_over_atoms(
-                    last_layer_feature_tmap
-                )
-        return last_layer_features_outputs
 
     def _get_output_last_layer_features_dict(
         self,
@@ -1061,120 +916,6 @@ class PET(nn.Module):
 
         return node_atomic_predictions_dict, edge_atomic_predictions_dict
 
-    def _get_output_atomic_predictions(
-        self,
-        systems: List[System],
-        node_atomic_predictions_dict: Dict[str, List[List[torch.Tensor]]],
-        edge_atomic_predictions_dict: Dict[str, List[List[torch.Tensor]]],
-        edge_vectors: torch.Tensor,
-        system_indices: torch.Tensor,
-        sample_labels: Labels,
-        outputs: Dict[str, ModelOutput],
-        selected_atoms: Optional[Labels],
-    ) -> Dict[str, TensorMap]:
-        """
-        Combine node and edge atomic predictions into final TensorMaps.
-        Handles rank-2 Cartesian tensors by symmetrizing them.
-        Returns per-atom or per-structure predictions based on output configuration.
-
-        :param systems: List of `metatomic.torch.System` objects to process.
-        :param node_atomic_predictions_dict: Dictionary mapping output names to
-            lists of lists of node atomic prediction tensors (one list per GNN layer,
-            one tensor per block).
-        :param edge_atomic_predictions_dict: Dictionary mapping output names to
-            lists of lists of edge atomic prediction tensors (one list per GNN layer,
-            one tensor per block).
-        :param edge_vectors: Tensor of edge vectors [n_atoms, max_num_neighbors, 3].
-        :param system_indices: Tensor mapping each atom to its system index
-            [n_atoms].
-        :param sample_labels: Labels for all atoms in the batch [n_atoms, 2].
-        :param outputs: Dictionary of requested outputs.
-        :param selected_atoms: Optional Labels specifying a subset of atoms to include.
-        :return: Dictionary mapping requested output names to TensorMaps of
-            predictions, either per-atom or summed over atoms.
-        """
-        atomic_predictions_tmap_dict: Dict[str, TensorMap] = {}
-        for output_name in self.target_names:
-            if output_name in outputs:
-                atomic_predictions_by_block = {
-                    key: torch.zeros(
-                        1, dtype=edge_vectors.dtype, device=edge_vectors.device
-                    )
-                    for key in self.output_shapes[output_name].keys()
-                }
-
-                node_atomic_predictions_by_block = node_atomic_predictions_dict[
-                    output_name
-                ]
-                edge_atomic_predictions_by_block = edge_atomic_predictions_dict[
-                    output_name
-                ]
-                for i in range(len(node_atomic_predictions_by_block)):
-                    node_atomic_prediction_block = node_atomic_predictions_by_block[i]
-                    edge_atomic_prediction_block = edge_atomic_predictions_by_block[i]
-                    for j, key in enumerate(atomic_predictions_by_block):
-                        node_atomic_predictions = node_atomic_prediction_block[j]
-                        edge_atomic_predictions = edge_atomic_prediction_block[j]
-                        atomic_predictions_by_block[key] = atomic_predictions_by_block[
-                            key
-                        ] + (node_atomic_predictions + edge_atomic_predictions)
-
-                if output_name == "non_conservative_stress":  # TODO: variants
-                    block_key = list(atomic_predictions_by_block.keys())[0]
-                    output_shapes_values = list(
-                        self.output_shapes[output_name].values()
-                    )
-                    num_properties = output_shapes_values[0][-1]
-                    symmetrized = process_non_conservative_stress(
-                        atomic_predictions_by_block[block_key],
-                        systems,
-                        system_indices,
-                        num_properties,
-                    )
-                    atomic_predictions_by_block[block_key] = symmetrized
-
-                blocks = [
-                    TensorBlock(
-                        values=atomic_predictions_by_block[key].reshape([-1] + shape),
-                        samples=sample_labels,
-                        components=components,
-                        properties=properties,
-                    )
-                    for key, shape, components, properties in zip(
-                        self.output_shapes[output_name].keys(),
-                        self.output_shapes[output_name].values(),
-                        self.component_labels[output_name],
-                        self.property_labels[output_name],
-                        strict=True,
-                    )
-                ]
-                atomic_predictions_tmap_dict[output_name] = TensorMap(
-                    keys=self.key_labels[output_name],
-                    blocks=blocks,
-                )
-        # If selected atoms request is provided, we slice the atomic predictions
-        # tensor maps to get the predictions for the selected atoms only.
-
-        if selected_atoms is not None:
-            for output_name, tmap in atomic_predictions_tmap_dict.items():
-                atomic_predictions_tmap_dict[output_name] = mts.slice(
-                    tmap, axis="samples", selection=selected_atoms
-                )
-
-        # If per-atom predictions are requested, we return the atomic predictions
-        # tensor maps. Otherwise, we sum the atomic predictions over the atoms
-        # to get the final per-structure predictions for each requested output.
-
-        for output_name, atomic_property in atomic_predictions_tmap_dict.items():
-            if outputs[output_name].per_atom:
-                atomic_predictions_tmap_dict[output_name] = atomic_property
-            else:
-                atomic_predictions_tmap_dict[output_name] = sum_over_atoms(
-                    atomic_property
-                )
-
-        return atomic_predictions_tmap_dict
-
     def _get_output_atomic_predictions_dict(
         self,
         node_atomic_predictions_dict: Dict[str, List[List[torch.Tensor]]],
@@ -1329,38 +1070,9 @@ class PET(nn.Module):
 
         return model
 
-    def export(self, metadata: Optional[ModelMetadata] = None) -> AtomisticModel:
-        dtype = next(self.parameters()).dtype
-        if dtype not in self.__supported_dtypes__:
-            raise ValueError(f"unsupported dtype {dtype} for PET")
-
-        # Make sure the model is all in the same dtype
-        # For example, after training, the additive models could still be in
-        # float64
-        self.to(dtype)
-
-        # Additionally, the composition model contains some `TensorMap`s that cannot
-        # be registered correctly with Pytorch. This function moves them:
-        self.additive_models[0].weights_to(torch.device("cpu"), torch.float64)
-
-        interaction_ranges = [self.num_gnn_layers * self.cutoff]
-        for additive_model in self.additive_models:
-            if hasattr(additive_model, "cutoff_radius"):
-                interaction_ranges.append(additive_model.cutoff_radius)
-        interaction_range = max(interaction_ranges)
-
-        capabilities = ModelCapabilities(
-            outputs=self.outputs,
-            atomic_types=self.atomic_types,
-            interaction_range=interaction_range,
-            length_unit=self.dataset_info.length_unit,
-            supported_devices=self.__supported_devices__,
-            dtype=dtype_to_str(dtype),
-        )
-
-        metadata = merge_metadata(self.metadata, metadata)
-
-        return AtomisticModel(self.eval(), metadata, capabilities)
+    def export(self, metadata: Optional[Any] = None) -> Any:
+        """Legacy export method - not needed for dict-based training."""
+        raise NotImplementedError("Export to AtomisticModel not supported in standalone version")
 
     def _train_dataset_info(self, dataset_info: DatasetInfo) -> DatasetInfo:
         """Converts the original dataset info to one corresponding to what PET
@@ -1392,12 +1104,7 @@ class PET(nn.Module):
                 len(comp.values) for comp in block.components
             ] + [len(block.properties.values)]
 
-        self.outputs[target_name] = ModelOutput(
-            quantity=target_info.quantity,
-            unit=target_info.unit,
-            per_atom=True,
-            description=target_info.description,
-        )
+        self.outputs[target_name] = ModelOutput(per_atom=True)
 
         self.node_heads[target_name] = torch.nn.ModuleList(
             [
@@ -1464,20 +1171,14 @@ class PET(nn.Module):
                     f"node_last_layers.{target_name}.{layer_index}.{key}.weight"
                 )
                 self.last_layer_parameter_names[target_name].append(
+                    f"node_last_layers.{target_name}.{layer_index}.{key}.bias"
+                )
+                self.last_layer_parameter_names[target_name].append(
                     f"edge_last_layers.{target_name}.{layer_index}.{key}.weight"
                 )
-
-        ll_features_name = get_last_layer_features_name(target_name)
-        self.outputs[ll_features_name] = ModelOutput(
-            per_atom=True, description=f"last layer features for {target_name}"
-        )
-        self.key_labels[target_name] = target_info.layout.keys
-        self.component_labels[target_name] = [
-            block.components for block in target_info.layout.blocks()
-        ]
-        self.property_labels[target_name] = [
-            block.properties for block in target_info.layout.blocks()
-        ]
+                self.last_layer_parameter_names[target_name].append(
+                    f"edge_last_layers.{target_name}.{layer_index}.{key}.bias"
+                )
 
     def _move_labels_to_device(self, device: torch.device) -> None:
         self.single_label = self.single_label.to(device)
@@ -1497,43 +1198,10 @@ class PET(nn.Module):
             for output_name, properties_tmap in self.property_labels.items()
         }
 
-    @classmethod
-    def upgrade_checkpoint(cls, checkpoint: Dict) -> Dict:
-        for v in range(1, cls.__checkpoint_version__):
-            if checkpoint["model_ckpt_version"] == v:
-                update = getattr(checkpoints, f"model_update_v{v}_v{v + 1}")
-                update(checkpoint)
-                checkpoint["model_ckpt_version"] = v + 1
-
-        if checkpoint["model_ckpt_version"] != cls.__checkpoint_version__:
-            raise RuntimeError(
-                f"Unable to upgrade the checkpoint: the checkpoint is using model "
-                f"version {checkpoint['model_ckpt_version']}, while the current model "
-                f"version is {cls.__checkpoint_version__}."
-            )
-
-        return checkpoint
-
-    def get_checkpoint(self) -> Dict:
-        model_state_dict = self.state_dict()
-        model_state_dict["finetune_config"] = self.finetune_config
-        checkpoint = {
-            "architecture_name": "pet",
-            "model_ckpt_version": self.__checkpoint_version__,
-            "metadata": self.metadata,
-            "model_data": {
-                "model_hypers": self.hypers,
-                "dataset_info": self.dataset_info,
-            },
-            "epoch": None,
-            "model_state_dict": model_state_dict,
-        }
-        return checkpoint
-
 
 def process_non_conservative_stress(
     tensor: torch.Tensor,
-    systems: List[System],
+    systems: Dict[str, torch.Tensor],
     system_indices: torch.Tensor,
     num_properties: int,
 ) -> torch.Tensor:
@@ -1542,7 +1210,7 @@ def process_non_conservative_stress(
     to predict the non-conservative stress.
 
     :param tensor: Tensor of shape [n_atoms, 9 * num_properties].
-    :param systems: List of `metatomic.torch.System` objects to process.
+    :param systems: System dict containing batched structure info.
     :param system_indices: Tensor mapping each atom to its system index [n_atoms].
     :param num_properties: Number of properties in the tensor (e.g., 6 for stress).
     :return: Symmetrized tensor of shape [n_atoms, 3, 3, num_properties], divided by the

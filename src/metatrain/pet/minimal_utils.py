@@ -123,3 +123,32 @@ class SimpleLogger:
 def get_logger(name: str) -> SimpleLogger:
     """Get a simple logger."""
     return SimpleLogger(name)
+
+
+# ========== Stub Types for Documentation ==========
+# These are minimal stubs for types used in documentation.py
+# They're not fully functional but allow imports to work
+
+class FixedCompositionWeights:
+    """Stub for removed additive model weights."""
+    pass
+
+
+class FixedScalerWeights:
+    """Stub for removed scaler weights."""
+    pass
+
+
+class LongRangeHypers:
+    """Stub for removed long-range hyperparameters."""
+    pass
+
+
+class LossSpecification:
+    """Stub for removed loss specification."""
+    pass
+
+
+def init_with_defaults(cls):
+    """Stub decorator that was used for initializing with defaults."""
+    return cls
