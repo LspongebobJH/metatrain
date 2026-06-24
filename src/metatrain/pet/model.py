@@ -936,6 +936,51 @@ class PET(ModelInterface[ModelHypers]):
             features_dict["features"] = sum_over_atoms(feature_tmap)
         return features_dict
 
+    def _get_output_features_dict(
+        self,
+        node_features_list: List[torch.Tensor],
+        edge_features_list: List[torch.Tensor],
+        cutoff_factors: torch.Tensor,
+        system_indices: torch.Tensor,
+        sample_indices: torch.Tensor,
+        selected_atoms_mask: Optional[torch.Tensor],
+        per_atom: bool,
+    ) -> Dict[str, torch.Tensor]:
+        """Dict-based version of _get_output_features."""
+        node_features = torch.cat(node_features_list, dim=1)
+        edge_features = torch.cat(edge_features_list, dim=2)
+        edge_features = (edge_features * cutoff_factors[:, :, None]).sum(dim=1)
+        features = torch.cat([node_features, edge_features], dim=1)
+
+        if selected_atoms_mask is not None:
+            features = features[selected_atoms_mask]
+            system_indices = system_indices[selected_atoms_mask]
+            sample_indices = sample_indices[selected_atoms_mask]
+
+        if not per_atom:
+            # Sum over atoms
+            n_systems = system_indices.max().item() + 1
+            summed = torch.zeros(
+                n_systems,
+                features.shape[1],
+                dtype=features.dtype,
+                device=features.device,
+            )
+            for i in range(n_systems):
+                mask = system_indices == i
+                if mask.any():
+                    summed[i] = features[mask].sum(dim=0)
+            features = summed
+            system_indices = torch.arange(n_systems, device=features.device, dtype=torch.long)
+            sample_indices = torch.zeros_like(system_indices)
+
+        return {
+            "values": features,
+            "system_indices": system_indices,
+            "atom_indices": sample_indices,
+            "per_atom": per_atom,
+        }
+
     def _calculate_last_layer_features(
         self,
         node_features_list: List[torch.Tensor],
@@ -1062,6 +1107,80 @@ class PET(ModelInterface[ModelHypers]):
                     last_layer_feature_tmap
                 )
         return last_layer_features_outputs
+
+    def _get_output_last_layer_features_dict(
+        self,
+        node_last_layer_features_dict: Dict[str, List[torch.Tensor]],
+        edge_last_layer_features_dict: Dict[str, List[torch.Tensor]],
+        cutoff_factors: torch.Tensor,
+        system_indices: torch.Tensor,
+        sample_indices: torch.Tensor,
+        selected_atoms_mask: Optional[torch.Tensor],
+        requested_outputs: Dict[str, ModelOutput],
+    ) -> Dict[str, Dict[str, torch.Tensor]]:
+        """Dict-based version of _get_output_last_layer_features."""
+        last_layer_features_dict: Dict[str, List[torch.Tensor]] = {}
+
+        # Accumulate features
+        for output_name in node_last_layer_features_dict.keys():
+            if not should_compute_last_layer_features(output_name, requested_outputs):
+                continue
+            if output_name not in last_layer_features_dict:
+                last_layer_features_dict[output_name] = []
+            for i in range(len(node_last_layer_features_dict[output_name])):
+                node_feats = node_last_layer_features_dict[output_name][i]
+                edge_feats = edge_last_layer_features_dict[output_name][i]
+                edge_feats = (edge_feats * cutoff_factors[:, :, None]).sum(dim=1)
+                last_layer_features_dict[output_name].append(node_feats)
+                last_layer_features_dict[output_name].append(edge_feats)
+
+        outputs_dict = {}
+        for output_name in requested_outputs:
+            if not (
+                output_name.startswith("mtt::aux::")
+                and output_name.endswith("_last_layer_features")
+            ):
+                continue
+
+            base_name = output_name.replace("mtt::aux::", "").replace(
+                "_last_layer_features", ""
+            )
+            if f"mtt::{base_name}" in last_layer_features_dict:
+                base_name = f"mtt::{base_name}"
+
+            features = torch.cat(last_layer_features_dict[base_name], dim=1)
+
+            if selected_atoms_mask is not None:
+                features = features[selected_atoms_mask]
+                sys_idx = system_indices[selected_atoms_mask]
+                samp_idx = sample_indices[selected_atoms_mask]
+            else:
+                sys_idx = system_indices
+                samp_idx = sample_indices
+
+            per_atom = requested_outputs[output_name].per_atom
+            if not per_atom:
+                n_systems = sys_idx.max().item() + 1
+                summed = torch.zeros(
+                    n_systems, features.shape[1],
+                    dtype=features.dtype, device=features.device
+                )
+                for i in range(n_systems):
+                    mask = sys_idx == i
+                    if mask.any():
+                        summed[i] = features[mask].sum(dim=0)
+                features = summed
+                sys_idx = torch.arange(n_systems, device=features.device, dtype=torch.long)
+                samp_idx = torch.zeros_like(sys_idx)
+
+            outputs_dict[output_name] = {
+                "values": features,
+                "system_indices": sys_idx,
+                "atom_indices": samp_idx,
+                "per_atom": per_atom,
+            }
+
+        return outputs_dict
 
     def _calculate_atomic_predictions(
         self,
