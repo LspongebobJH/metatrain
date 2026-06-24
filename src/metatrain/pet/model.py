@@ -162,107 +162,65 @@ class PET(nn.Module):
             self.num_readout_layers * self.d_head * self.NUM_FEATURE_TYPES
         )  # for LLPR
 
-        # the model is always capable of outputting the internal features
+        # Simplified outputs (no TensorMap metadata)
         self.outputs = {
-            "features": ModelOutput(per_atom=True, description="internal features"),
-            "mtt::aux::cutoff_stats": ModelOutput(
-                per_atom=True,
-                description=(
-                    "Per-atom adaptive-cutoff diagnostics: column 0 = atomic_cutoff, "
-                    "column 1 = num_neighbors. If requested per structure, "
-                    "averages across all atoms are returned."
-                ),
-            ),
+            "energy": ModelOutput(per_atom=False),
+            "forces": ModelOutput(per_atom=True),
+            "stress": ModelOutput(per_atom=False),
         }
 
-        # Modified dataset_info with the targets as they will be seen by PET
-        # during training.
-        train_dataset_info = self._train_dataset_info(dataset_info)
-
-        self.output_shapes: Dict[str, Dict[str, List[int]]] = {}
-        self.key_labels: Dict[str, Labels] = {}
-        self.property_labels: Dict[str, List[Labels]] = {}
-        self.component_labels: Dict[str, List[List[Labels]]] = {}
+        # Simplified target initialization for dict-based training
         self.target_names: List[str] = []
-        self.last_layer_parameter_names: Dict[str, List[str]] = {}  # for LLPR
-        for target_name, target_info in train_dataset_info.targets.items():
-            self.target_names.append(target_name)
-            self._add_output(target_name, target_info)
+        if dataset_info and dataset_info.targets:
+            for target_name, target_info in dataset_info.targets.items():
+                self.target_names.append(target_name)
+                # Simple output head for each target
+                if target_info.quantity == "energy":
+                    self.node_last_layers[target_name] = nn.Linear(
+                        self.last_layer_feature_size, 1
+                    )
+                elif target_info.quantity == "forces":
+                    # Forces computed via autograd
+                    pass
+                elif target_info.quantity == "stress":
+                    # Stress computed via autograd
+                    pass
 
-        self.register_buffer(
-            "species_to_species_index",
-            torch.full((max(self.atomic_types) + 1,), -1),
-        )
+        # Create species index mapping as a buffer (for device handling)
+        species_index_tensor = torch.full((max(self.atomic_types) + 1,), -1, dtype=torch.long)
         for i, species in enumerate(self.atomic_types):
-            self.species_to_species_index[species] = i
+            species_index_tensor[species] = i
+        self.register_buffer("species_index_buffer", species_index_tensor)
 
-        # long-range module
-        if self.hypers["long_range"]["enable"]:
-            self.long_range = True
-            if not self.hypers["long_range"]["use_ewald"]:
-                warnings.warn(
-                    "Training PET with the LongRangeFeaturizer initialized "
-                    "with `use_ewald=False` causes instabilities during training. "
-                    "The `use_ewald` variable will be force-switched to `True`. "
-                    "during training.",
-                    UserWarning,
-                    stacklevel=2,
-                )
-            self.long_range_featurizer = LongRangeFeaturizer(
-                hypers=self.hypers["long_range"],
-                feature_dim=self.d_node,
-                neighbor_list_options=self.requested_nl,
-            )
-        else:
-            self.long_range = False
-            self.long_range_featurizer = DummyLongRangeFeaturizer()  # for torchscript
+        # Long-range interactions disabled (removed LongRangeFeaturizer dependency)
+        self.long_range = False
 
-        # additive models: these are handled by the trainer at training
-        # time, and they are added to the output at evaluation time
-        composition_model = CompositionModel(
-            hypers={},
-            dataset_info=DatasetInfo(
-                length_unit=train_dataset_info.length_unit,
-                atomic_types=self.atomic_types,
-                targets={
-                    target_name: target_info
-                    for target_name, target_info in train_dataset_info.targets.items()
-                    if CompositionModel.is_valid_target(target_name, target_info)
-                },
-            ),
-        )
-        additive_models = [composition_model]
+        # Additive models disabled (removed ZBL, CompositionModel dependencies)
+        # These were handled by the old trainer - dict_trainer doesn't use them
+        self.additive_models = nn.ModuleList()
 
-        # Adds the ZBL repulsion model if requested
-        if self.hypers["zbl"]:
-            zbl_targets = {
-                target_name: target_info
-                for target_name, target_info in train_dataset_info.targets.items()
-                if ZBL.is_valid_target(target_name, target_info)
-            }
-            additive_models.append(
-                ZBL(
-                    {},
-                    dataset_info=DatasetInfo(
-                        length_unit=train_dataset_info.length_unit,
-                        atomic_types=self.atomic_types,
-                        targets=zbl_targets,
-                    ),
-                )
-            )
-        self.additive_models = torch.nn.ModuleList(additive_models)
+        # Scaler disabled (dict_trainer has its own ScalerDict)
+        # self.scaler = None  # Removed
 
-        # scaler: this is also handled by the trainer at training time
-        self.scaler = Scaler(hypers={}, dataset_info=train_dataset_info)
+        # Compatibility module for systems_to_batch conversion
+        # Only used if forward_dict receives List[System] instead of dict
+        self.compatibility = None  # Will be lazy-initialized if needed
 
-        self.single_label = Labels.single()
+        logger.info("PET model initialized successfully")
+        logger.info(f"  Atomic types: {self.atomic_types}")
+        logger.info(f"  GNN layers: {self.num_gnn_layers}")
+        logger.info(f"  Targets: {self.target_names}")
 
+        # Finetuning configuration
         self.finetune_config: Dict[str, Any] = {}
 
     def supported_outputs(self) -> Dict[str, ModelOutput]:
+        """Return dict of supported model outputs."""
         return self.outputs
 
-    def restart(self, dataset_info: DatasetInfo) -> "PET":
+    def requested_neighbor_lists(self) -> List[NeighborListOptions]:
+        """Return list of requested neighbor list options."""
+        return [self.requested_nl]
         # merge old and new dataset info
         merged_info = self.dataset_info.union(dataset_info)
         new_atomic_types = [
@@ -311,357 +269,8 @@ class PET(nn.Module):
     def requested_neighbor_lists(self) -> List[NeighborListOptions]:
         return [self.requested_nl]
 
-    def forward(
-        self,
-        systems: List[System],
-        outputs: Dict[str, ModelOutput],
-        selected_atoms: Optional[Labels] = None,
-        return_tensor_map: bool = True,  # For backward compatibility
-    ) -> Union[Dict[str, TensorMap], Dict[str, torch.Tensor]]:
-        """
-        Forward pass of the PET model (DEPRECATED - use forward_dict instead).
-
-        .. deprecated:: refactor
-            This method uses metatensor.TensorMap and will be removed in a future version.
-            Use :meth:`forward_dict` instead for pure PyTorch tensor operations.
-
-        For new code, use::
-
-            from metatrain.pet.modules.simple_structures import prepare_batch_full
-
-            batch = prepare_batch_full(systems, model=model, cutoff_radius=5.0)
-            predictions = model.forward_dict(batch, output_list=["energy", "forces"])
-
-        Forward pass of the PET model.
-
-        The forward pass processes atomic systems through multiple stages to produce
-        predictions for the requested outputs. The computation follows a graph neural
-        network architecture with attention-based message passing.
-
-        **Stage 0: Input Preparation**
-
-        The input systems are first converted into a batched representation containing:
-
-        - `element_indices_nodes` [n_atoms]: Atomic species of the central atoms
-        - `element_indices_neighbors` [n_atoms, max_num_neighbors]: Atomic species of
-          neighboring atoms
-        - `edge_vectors` [n_atoms, max_num_neighbors, 3]: Cartesian edge vectors
-          between central atoms and their neighbors
-        - `padding_mask` [n_atoms, max_num_neighbors]: Mask indicating real vs padded
-          neighbors
-        - `reverse_neighbor_index` [n_atoms * max_num_neighbors]: Index of the ji edge
-          for each ij edge, once the edges are flattened into an array whose first
-          dimension is n_atoms * max_num_neighbors
-        - `system_indices` [n_atoms]: System index for each central atom
-        - `sample_labels` [n_atoms, 2]: Metatensor Labels containing indices of each
-          atom in each system
-
-        **Stage 1: Feature Computation via GNN Layers**
-
-        Node and edge representations are computed by iterating through the GNN layers
-        following one of two featurization strategies:
-
-        - **Feedforward featurization**: Features are propagated through all
-          `num_gnn_layers` GNN layers sequentially, using only the final layer outputs
-          for readout. At each layer, forward and reversed edge messages are combined
-          using combination MLPs to enable bidirectional information flow.
-
-        - **Residual featurization**: Intermediate node and edge features from each
-          GNN layer are saved and used during readout. Edge messages between layers are
-          averaged to maintain information from all hops.
-
-        During this stage, the model:
-
-        - Embeds atomic species into learned node and edge representations
-        - Applies Cartesian transformer layers to update features via attention
-        - Uses reversed neighbor lists to enable bidirectional message passing, where
-          the new input message from atom `j` to atom `i` in GNN layer N+1 is the
-          reversed message from atom `i` to atom `j` in GNN layer N
-        - Applies cutoff functions to weight interactions by distance
-
-        If the long-range module is enabled, electrostatic features computed via Ewald
-        summation (during training) or Particle-Particle Particle Mesh Ewald (P3M)
-        (during evaluation) are added to the node features from each GNN layer.
-
-        **Stage 2: Intermediate Feature Output (Optional)**
-
-        If "features" is requested in the outputs, node and edge features from all
-        layers are concatenated to produce intermediate representations. Edge features
-        are summed over neighbors with cutoff weighting to obtain per-node
-        contributions. This output can be used for transfer learning or analysis.
-
-        **Stage 3: Last Layer Feature Computation**
-
-        For each requested output, output-specific heads (shallow MLPs with two linear
-        layers and SiLU activations) are applied to both node and edge features from
-        each GNN layer. This produces last layer features that are specialized for each
-        prediction target. These features can be optionally returned as auxiliary
-        outputs (e.g., "mtt::aux::energy_last_layer_features") for analysis or
-        transfer learning.
-
-        **Stage 4: Atomic Predictions**
-
-        Final linear layers are applied to the last layer features to produce per-atom
-        predictions for each requested output:
-
-        - Node and edge last layer features are processed through separate linear
-          layers for each output block
-        - Contributions from all GNN layers are summed
-        - Edge contributions are summed over neighbors with cutoff weighting
-        - For rank-2 Cartesian tensors (e.g., stress), predictions are symmetrized and
-          normalized by cell volume
-        - Multiple tensor blocks per output are handled independently
-
-        **Post-processing (Evaluation Only)**
-
-        During evaluation (not training), the following transformations are applied:
-
-        1. **Scaling**: Predictions are scaled using learned or configured scale
-           factors
-        2. **Additive contributions**: Composition model and optional ZBL repulsion
-           contributions are added to the predictions
-
-        :param systems: List of `metatomic.torch.System` objects to process. Each
-            system should contain atomic positions, species, and cell information, with
-            neighbor lists computed according to `requested_neighbor_lists()`.
-        :param outputs: Dictionary of requested outputs in the format
-            {output_name: ModelOutput(...)}. The model supports:
-
-            - Target properties (energy, forces, stress, etc.)
-            - "features": intermediate representations from Stage 2
-            - Auxiliary last layer features (e.g.,
-              "mtt::aux::energy_last_layer_features")
-
-        :param selected_atoms: Optional `metatensor.torch.Labels` object specifying a
-            subset of atoms for which to compute outputs. If `None`, all atoms are
-            included. This is useful for computing properties for specific atomic
-            environments.
-        :return: Dictionary of `metatensor.torch.TensorMap` objects containing the
-            requested outputs. Each TensorMap contains per-atom or per-structure
-            predictions (depending on the ModelOutput configuration) with appropriate
-            metatensor metadata (samples, components, properties).
-        """
-        # Emit deprecation warning
-        warnings.warn(
-            "forward() with TensorMap outputs is deprecated. "
-            "Use forward_dict() for pure PyTorch operations. "
-            "See DICT_TRAINING_GUIDE.md for migration instructions.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-
-        device = systems[0].device
-        return_dict: Dict[str, TensorMap] = {}
-        nl_options = self.requested_neighbor_lists()[0]
-
-        if self.single_label.values.device != device:
-            self._move_labels_to_device(device)
-
-        with torch.profiler.record_function("PET::systems_to_batch"):
-            # **Stage 0: Input Preparation**
-            # Use compatibility wrapper that works with both old and new formats
-            batch_dict = systems_to_batch_compatible(
-                systems,
-                nl_options,
-                self.atomic_types,
-                self.species_to_species_index,
-                self.cutoff_function,
-                self.cutoff_width,
-                self.num_neighbors_adaptive,
-                self.adaptive_cutoff_method,
-            )
-
-            # Unpack for backward compatibility (can be removed later)
-            (
-                element_indices_nodes,
-                element_indices_neighbors,
-                edge_vectors,
-                edge_distances,
-                padding_mask,
-                reverse_neighbor_index,
-                cutoff_factors,
-                system_indices,
-                sample_labels,
-                species,
-                atomic_cutoffs_stats,
-            ) = unpack_batch_dict(batch_dict)
-
-        if "mtt::aux::cutoff_stats" in outputs:
-            with torch.profiler.record_function("PET::_get_cutoff_stats"):
-                return_dict["mtt::aux::cutoff_stats"] = self._get_cutoff_stats(
-                    atomic_cutoffs_stats,
-                    padding_mask,
-                    sample_labels,
-                    selected_atoms,
-                    outputs["mtt::aux::cutoff_stats"].per_atom,
-                )
-
-        # the scaled_dot_product_attention function from torch cannot do
-        # double backward, so we will use manual attention if needed
-
-        # jiahang: debug! TODO, scaled_dot_product_attention can do double backward, try to switch back to it, 
-        # since we need flash attention for speed up. this matters only for conservative training. for non
-        # conservative training, edge_vectors, relying on atom positions, requires no gradients, so use_manual_attention == False.
-        use_manual_attention = edge_vectors.requires_grad and self.training
-
-        with torch.profiler.record_function("PET::_calculate_features"):
-            # **Stage 1: Feature Computation via GNN Layers**
-            featurizer_inputs: Dict[str, torch.Tensor] = dict(
-                element_indices_nodes=element_indices_nodes,
-                element_indices_neighbors=element_indices_neighbors,
-                edge_vectors=edge_vectors,
-                edge_distances=edge_distances,
-                reverse_neighbor_index=reverse_neighbor_index,
-                padding_mask=padding_mask,
-                cutoff_factors=cutoff_factors,
-            )
-            node_features_list, edge_features_list = self._calculate_features(
-                featurizer_inputs,
-                use_manual_attention=use_manual_attention,
-            )
-
-            # If the long-range module is activated, we add the long-range features
-            # on top of the node features
-
-            if self.long_range:
-                long_range_features = self._calculate_long_range_features(
-                    systems, node_features_list, edge_distances, padding_mask
-                )
-                for i in range(self.num_readout_layers):
-                    node_features_list[i] = (
-                        node_features_list[i] + long_range_features
-                    ) * 0.5**0.5
-
-        # **Stage 2: Intermediate Feature Output (Optional)**
-        with torch.profiler.record_function("PET::_get_output_features"):
-            if "features" in outputs:
-                features_dict = self._get_output_features(
-                    node_features_list,
-                    edge_features_list,
-                    cutoff_factors,
-                    selected_atoms,
-                    sample_labels,
-                    outputs,
-                )
-                # Since return_dict.update(features_dict) is not Torch-Scriptable,
-                # we use a simple iteration over the features_dict items.
-                for k, v in features_dict.items():
-                    return_dict[k] = v
-
-        # **Stage 3: Last Layer Feature Computation**
-        with torch.profiler.record_function("PET::_calculate_last_layer_features"):
-            node_last_layer_features_dict, edge_last_layer_features_dict = (
-                self._calculate_last_layer_features(
-                    node_features_list,
-                    edge_features_list,
-                )
-            )
-            last_layer_features_dict = self._get_output_last_layer_features(
-                node_last_layer_features_dict,
-                edge_last_layer_features_dict,
-                cutoff_factors,
-                selected_atoms,
-                sample_labels,
-                outputs,
-            )
-
-            for k, v in last_layer_features_dict.items():
-                return_dict[k] = v
-
-        # **Stage 4: Atomic Predictions**
-        with torch.profiler.record_function("PET::_calculate_atomic_predictions"):
-            node_atomic_predictions_dict, edge_atomic_predictions_dict = (
-                self._calculate_atomic_predictions(
-                    node_last_layer_features_dict,
-                    edge_last_layer_features_dict,
-                    padding_mask,
-                    cutoff_factors,
-                    outputs,
-                )
-            )
-            atomic_predictions_dict = self._get_output_atomic_predictions(
-                systems,
-                node_atomic_predictions_dict,
-                edge_atomic_predictions_dict,
-                edge_vectors,
-                system_indices,
-                sample_labels,
-                outputs,
-                selected_atoms,
-            )
-
-            for k, v in atomic_predictions_dict.items():
-                return_dict[k] = v
-
-        # **Post-processing (Evaluation Only)**
-        with torch.profiler.record_function("PET::post-processing"):
-            if not self.training:
-                # at evaluation, we also introduce the scaler and additive contributions
-                return_dict = self.scaler(
-                    systems,
-                    return_dict,
-                    selected_atoms=selected_atoms,
-                    use_per_target_scales=True,
-                    use_per_property_scales=True,
-                )
-                for additive_model in self.additive_models:
-                    outputs_for_additive_model: Dict[str, ModelOutput] = {}
-                    for name, output in outputs.items():
-                        if name in additive_model.outputs:
-                            outputs_for_additive_model[name] = output
-                    additive_contributions = additive_model(
-                        systems,
-                        outputs_for_additive_model,
-                        selected_atoms,
-                    )
-                    for name in additive_contributions:
-                        # TODO: uncomment this after metatensor.torch.add
-                        # is updated to handle sparse sums
-                        # return_dict[name] = metatensor.torch.add(
-                        #     return_dict[name],
-                        #     additive_contributions[name].to(
-                        #         device=return_dict[name].device,
-                        #         dtype=return_dict[name].dtype
-                        #         ),
-                        # )
-                        # TODO: "manual" sparse sum: update to metatensor.torch.add
-                        # after sparse sum is implemented in metatensor.operations
-                        output_blocks: List[TensorBlock] = []
-                        for k, b in return_dict[name].items():
-                            if k in additive_contributions[name].keys:
-                                output_blocks.append(
-                                    _add_block_block(
-                                        b,
-                                        additive_contributions[name]
-                                        .block(k)
-                                        .to(device=b.device, dtype=b.dtype),
-                                    )
-                                )
-                            else:
-                                output_blocks.append(
-                                    TensorBlock(
-                                        values=b.values,
-                                        samples=b.samples,
-                                        components=b.components,
-                                        properties=b.properties,
-                                    )
-                                )
-                        return_dict[name] = TensorMap(
-                            return_dict[name].keys, output_blocks
-                        )
-
-                # For atomic basis targets, sparsify to create blocks with "atom_type"
-                # in the key dimensions, and ensure properties are unpadded.
-                for k in atomic_predictions_dict.keys():
-                    if self.dataset_info.targets[k].is_atomic_basis:
-                        return_dict[k] = sparsify_atomic_basis_target(
-                            systems,
-                            return_dict[k],
-                            self.dataset_info.targets[k].layout,
-                            species,
-                        )
-
-        return return_dict
+    # === OLD METHODS REMOVED (forward, restart, export, etc.) ===
+    # These methods used TensorMap/metatensor and are not needed for dict training
 
     def forward_dict(
         self,
