@@ -74,7 +74,6 @@ class DictTrainer:
         self,
         model,
         train_loader: DataLoader,
-        val_loader: Optional[DataLoader] = None,
         optimizer: Optional[torch.optim.Optimizer] = None,
         scheduler: Optional[LambdaLR] = None,
         device: str = "cuda",
@@ -86,7 +85,6 @@ class DictTrainer:
         Args:
             model: PET model with forward_dict() method
             train_loader: Training data loader
-            val_loader: Validation data loader (optional)
             optimizer: Optimizer (if None, creates Adam)
             scheduler: Learning rate scheduler (optional)
             device: Device to train on
@@ -94,7 +92,6 @@ class DictTrainer:
         """
         self.model = model.to(device)
         self.train_loader = train_loader
-        self.val_loader = val_loader
         self.device = device
 
         # Set default hyperparameters
@@ -131,7 +128,6 @@ class DictTrainer:
         # Training state
         self.epoch = 0
         self.step = 0
-        self.best_val_loss = float("inf")
 
         # Create checkpoint directory
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -227,83 +223,6 @@ class DictTrainer:
 
         return metrics
 
-    def validate(self) -> Dict[str, float]:
-        """
-        Validate the model.
-
-        Returns:
-            Dictionary with validation metrics
-        """
-        if self.val_loader is None:
-            return {}
-
-        self.model.eval()
-
-        total_loss = 0.0
-        loss_components = {}
-        n_batches = 0
-
-        val_rmse = RMSEAccumulatorDict()
-        val_mae = MAEAccumulatorDict()
-
-        with torch.no_grad():
-            for batch in tqdm(self.val_loader, desc="Validation"):
-                # Move batch to device
-                systems = [sys.to(self.device) for sys in batch["systems"]]
-                targets = {
-                    key: {k: v.to(self.device) for k, v in val.items()}
-                    for key, val in batch["targets"].items()
-                }
-
-                # Prepare batch for model
-                batch_dict = prepare_batch_full(
-                    systems,
-                    model=self.model,
-                    cutoff_radius=self.model.hypers["cutoff_radius"],
-                )
-
-                # Forward pass
-                predictions = self.model.forward_dict(
-                    batch_dict,
-                    output_list=list(targets.keys()),
-                )
-
-                # Compute loss
-                loss, loss_dict = compute_loss_dict(
-                    predictions,
-                    targets,
-                    self.loss_weights,
-                )
-
-                # Accumulate metrics
-                total_loss += loss.item()
-                n_batches += 1
-
-                for key, value in loss_dict.items():
-                    if key not in loss_components:
-                        loss_components[key] = 0.0
-                    loss_components[key] += value.item()
-
-                # Update accumulators
-                val_rmse.update(predictions, targets)
-                val_mae.update(predictions, targets)
-
-        # Compute final metrics
-        avg_loss = total_loss / n_batches
-        avg_loss_components = {key: val / n_batches for key, val in loss_components.items()}
-
-        rmse_metrics = val_rmse.finalize()
-        mae_metrics = val_mae.finalize()
-
-        metrics = {
-            "val_loss": avg_loss,
-            **{f"val_{k}": v for k, v in avg_loss_components.items()},
-            **{f"val_{k}": v for k, v in rmse_metrics.items()},
-            **{f"val_{k}": v for k, v in mae_metrics.items()},
-        }
-
-        return metrics
-
     def train(self) -> Dict[str, List[float]]:
         """
         Run full training loop.
@@ -313,7 +232,6 @@ class DictTrainer:
         """
         history = {
             "train_loss": [],
-            "val_loss": [],
         }
 
         ROOT_LOGGER.info("Starting training...")
@@ -326,47 +244,32 @@ class DictTrainer:
             train_metrics = self.train_epoch()
             epoch_time = time.time() - epoch_start
 
-            # Validation
-            val_metrics = self.validate()
-
             # Log metrics
             ROOT_LOGGER.info(f"\nEpoch {epoch}/{self.num_epochs}")
             ROOT_LOGGER.info(f"Time: {epoch_time:.2f}s")
             ROOT_LOGGER.info(f"Train loss: {train_metrics['loss']:.6f}")
-            if val_metrics:
-                ROOT_LOGGER.info(f"Val loss: {val_metrics['val_loss']:.6f}")
 
             # Log detailed metrics
             for key, value in train_metrics.items():
                 if key != "loss":
                     ROOT_LOGGER.info(f"  Train {key}: {value:.6f}")
-            for key, value in val_metrics.items():
-                if key != "val_loss":
-                    ROOT_LOGGER.info(f"  {key}: {value:.6f}")
 
             # Save history
             history["train_loss"].append(train_metrics["loss"])
-            if val_metrics:
-                history["val_loss"].append(val_metrics["val_loss"])
 
             # Save checkpoint
             if (epoch + 1) % self.checkpoint_interval == 0:
-                self.save_checkpoint(val_metrics.get("val_loss", train_metrics["loss"]))
-
-            # Early stopping check
-            if val_metrics and val_metrics["val_loss"] < self.best_val_loss:
-                self.best_val_loss = val_metrics["val_loss"]
-                self.save_checkpoint(val_metrics["val_loss"], is_best=True)
+                self.save_checkpoint(train_metrics["loss"])
 
         ROOT_LOGGER.info("Training complete!")
         return history
 
-    def save_checkpoint(self, val_loss: float, is_best: bool = False):
+    def save_checkpoint(self, train_loss: float, is_best: bool = False):
         """
         Save model checkpoint.
 
         Args:
-            val_loss: Validation loss
+            train_loss: Training loss
             is_best: Whether this is the best model so far
         """
         checkpoint = {
