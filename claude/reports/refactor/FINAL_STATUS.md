@@ -21,12 +21,12 @@
 - All non-PET models deleted
 
 **Phase 3: Data Structure Simplification (100%)** ⭐
-- ✅ SimpleSystem dataclass created
-- ✅ SimpleAseDBDataset implemented
+- ✅ System dataclass created
+- ✅ AseDBDataset implemented
 - ✅ prepare_batch_full() - Pure PyTorch batch prep (616 lines)
 - ✅ Compatibility layer created
 - ✅ **PET model.py integrated with pure PyTorch batch prep**
-- ✅ Model now accepts System/SimpleSystem/dict inputs
+- ✅ Model now accepts System/System/dict inputs
 
 ### 🔄 Partially Complete
 
@@ -69,7 +69,7 @@ batch = unpack_batch_dict(batch_dict)  # Unpack for compat
 
 2. **Backward compatible** ✅
    - Still accepts metatomic.System (old training scripts work)
-   - Also accepts SimpleSystem (new simplified format)
+   - Also accepts System (new simplified format)
    - Also accepts pre-batched dicts (most efficient)
 
 3. **Easy to complete** ✅
@@ -132,7 +132,7 @@ TensorMap construction → Dict[str, TensorMap]
 
 **After (Current)**:
 ```
-System/SimpleSystem/dict → systems_to_batch_compatible() → dict
+System/System/dict → systems_to_batch_compatible() → dict
     ↓
 unpack_batch_dict() → 11-tuple (compat layer)
     ↓
@@ -143,7 +143,7 @@ TensorMap construction → Dict[str, TensorMap]
 
 **Target (Final)**:
 ```
-SimpleSystem/dict → prepare_batch_full() → dict
+System/dict → prepare_batch_full() → dict
     ↓
 PET GNN layers (PyTorch) - UNCHANGED
     ↓

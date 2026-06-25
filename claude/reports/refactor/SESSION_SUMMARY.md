@@ -29,7 +29,7 @@
 - ✅ Created comprehensive dependency analysis (34KB report)
 - ✅ Identified all 26 metatensor.TensorMap usage locations
 - ✅ Identified all metatomic.System dependencies  
-- ✅ Designed `SimpleSystem` dataclass
+- ✅ Designed `System` dataclass
 - ✅ Created baseline test infrastructure
 - ⏸️ **PENDING**: Complete batch_preparation.py implementation
 - ⏸️ **PENDING**: Modify PET model.py to accept dicts
@@ -91,7 +91,7 @@
 **Total documentation**: >100KB
 
 ### Code Created
-1. `src/metatrain/pet/modules/simple_structures.py` (19KB) - SimpleSystem dataclass
+1. `src/metatrain/pet/modules/simple_structures.py` (19KB) - System dataclass
 2. `src/metatrain/pet/modules/batch_preparation.py` - Batch prep skeleton
 3. `tests/refactor_baseline/test_pet_model_baseline.py` (12KB) - Baseline tests
 4. `tests/refactor_baseline/tensor_utils.py` (6.4KB) - Comparison utilities
@@ -129,7 +129,7 @@ acdbb15 Phase 3 progress: Analysis complete, implementation in progress
    - Keep all internal model logic unchanged
 
 3. **Update dataloader**
-   - Modify ase_db_datasets.py to output SimpleSystem
+   - Modify ase_db_datasets.py to output System
    - Remove metatomic.System conversion
    - Update collate function
 
@@ -193,7 +193,7 @@ acdbb15 Phase 3 progress: Analysis complete, implementation in progress
 
 ## Technical Decisions Made
 
-### 1. Use SimpleSystem Dataclass
+### 1. Use System Dataclass
 **Rationale**: Type safety, validation, IDE support while staying simple
 
 ### 2. Return Dict[str, Tensor] Instead of TensorMap

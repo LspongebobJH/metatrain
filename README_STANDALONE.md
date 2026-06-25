@@ -32,7 +32,7 @@ pip install -e .
 ```python
 from metatrain.pet.model import PET
 from metatrain.pet.dict_trainer import DictTrainer
-from metatrain.pet.ase_dataloader import SimpleAseDBDataset
+from metatrain.pet.ase_dataloader import AseDBDataset
 from metatrain.pet.minimal_utils import DatasetInfo
 from torch.utils.data import DataLoader
 
@@ -52,7 +52,7 @@ model = PET(
 )
 
 # 2. Load data
-train_dataset = SimpleAseDBDataset(
+train_dataset = AseDBDataset(
     "train.db",
     targets={"energy": {"quantity": "energy"}}
 )

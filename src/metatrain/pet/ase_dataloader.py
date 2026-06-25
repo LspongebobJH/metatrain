@@ -8,14 +8,14 @@ dict-based dataloader that works directly with PyTorch tensors.
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 import torch
-from torch.utils.data import Dataset
+from fairchem.core.datasets import AseDBDataset
 from ase import Atoms
 from ase.db import connect
 
 from .minimal_utils import DatasetInfo, TargetInfo
 
 
-class SimpleSystem:
+class System:
     """Simple wrapper for atomic system data."""
 
     def __init__(
@@ -31,7 +31,7 @@ class SimpleSystem:
         self.pbc = pbc
 
     def to(self, device):
-        return SimpleSystem(
+        return System(
             self.positions.to(device),
             self.types.to(device),
             self.cell.to(device),
@@ -39,19 +39,18 @@ class SimpleSystem:
         )
 
 
-def atoms_to_simple_system(atoms: Atoms) -> SimpleSystem:
-    """Convert ASE Atoms to SimpleSystem."""
+def atoms_to_simple_system(atoms: Atoms) -> System:
+    """Convert ASE Atoms to System."""
     positions = torch.tensor(atoms.positions, dtype=torch.float64)
     types = torch.tensor(atoms.numbers, dtype=torch.int32)
     cell = torch.tensor(atoms.cell.array, dtype=torch.float64)
     pbc = torch.tensor(atoms.pbc, dtype=torch.bool)
 
-    return SimpleSystem(positions, types, cell, pbc)
+    return System(positions, types, cell, pbc)
 
 
 def extract_targets_from_atoms(
     atoms: Atoms,
-    target_config: Dict[str, TargetInfo],
 ) -> Dict[str, torch.Tensor]:
     """
     Extract training targets from ASE Atoms calculator results.
@@ -76,17 +75,17 @@ def extract_targets_from_atoms(
     results = atoms.calc.results
 
     # Energy
-    if "energy" in target_config and "energy" in results:
+    if "energy" in results:
         energy = results["energy"]
         targets["energy"] = torch.tensor([energy], dtype=torch.float64)
 
     # Forces (POSITIVE, physical convention)
-    if "forces" in target_config and "forces" in results:
+    if "forces" in results:
         forces = results["forces"]
         targets["forces"] = torch.tensor(forces, dtype=torch.float64)
 
     # Stress (full 3x3 tensor)
-    if "stress" in target_config and "stress" in results:
+    if "stress" in results:
         stress = results["stress"]
         # ASE stores stress as [xx, yy, zz, yz, xz, xy] (Voigt notation)
         # Convert to full 3x3 tensor
@@ -105,37 +104,22 @@ def extract_targets_from_atoms(
     return targets
 
 
-class SimpleAseDBDataset(Dataset):
+class AseDBDatasetCustomized(AseDBDataset):
     """
     Simplified ASE DB dataset that returns dicts instead of TensorMaps.
 
-    This is a drop-in replacement for AseDBDatasetCustomized that:
-    - Returns SimpleSystem instead of metatomic.System
+    This is a drop-in replacement for AseDBDatasetCustomizedCustomized that:
+    - Returns System instead of metatomic.System
     - Returns dict of tensors instead of TensorMap targets
     - Preserves all necessary functionality for PET training
     """
 
     def __init__(
         self,
-        db_path: Union[str, Path],
-        target_config: Dict[str, TargetInfo],
-        subset: Optional[List[int]] = None,
+        *args,
+        **kwargs,
     ):
-        self.db_path = Path(db_path)
-        self.target_config = target_config
-        self.subset = subset
-
-        # Open database
-        self.db = connect(str(self.db_path))
-
-        # Determine length
-        if subset is not None:
-            self._length = len(subset)
-        else:
-            self._length = self.db.count()
-
-    def __len__(self) -> int:
-        return self._length
+        super().__init__(*args, **kwargs)
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         """
@@ -143,42 +127,26 @@ class SimpleAseDBDataset(Dataset):
 
         Returns:
             Dictionary with keys:
-                - "system": SimpleSystem object
+                - "system": System object
                 - "targets": Dict[str, torch.Tensor] of training targets
-                - "metadata": Dict with structure information
         """
-        # Map subset index to database index
-        if self.subset is not None:
-            db_idx = self.subset[idx]
-        else:
-            db_idx = idx + 1  # ASE DB is 1-indexed
+        atoms = self.get_atoms(idx)
 
-        # Load atoms
-        row = self.db.get(db_idx)
-        atoms = row.toatoms()
-
-        # Convert to SimpleSystem
+        # Convert to System
         system = atoms_to_simple_system(atoms)
 
         # Extract targets
-        targets = extract_targets_from_atoms(atoms, self.target_config)
-
-        # Metadata
-        metadata = {
-            "structure_index": db_idx,
-            "n_atoms": len(atoms),
-        }
+        targets = extract_targets_from_atoms(atoms)
 
         return {
             "system": system,
             "targets": targets,
-            "metadata": metadata,
         }
 
 
 def simple_collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
-    Collate function for SimpleAseDBDataset.
+    Collate function for AseDBDatasetCustomized.
 
     Concatenates multiple samples into a batched format.
 
@@ -187,7 +155,7 @@ def simple_collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     Returns:
         Dictionary with batched tensors:
-            - "systems": List[SimpleSystem] (not concatenated yet)
+            - "systems": List[System] (not concatenated yet)
             - "targets": Dict[str, torch.Tensor] (concatenated appropriately)
             - "metadata": Dict with batch information
     """
@@ -220,21 +188,8 @@ def simple_collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
             # Stack stress: [batch_size, 3, 3]
             batched_targets["stress"] = torch.stack(target_list, dim=0)
 
-    # Build metadata
-    n_atoms_per_system = torch.tensor(
-        [sample["metadata"]["n_atoms"] for sample in batch],
-        dtype=torch.long
-    )
-
-    # Atom-to-system mapping
-    atom_to_system = torch.repeat_interleave(
-        torch.arange(len(batch), dtype=torch.long),
-        n_atoms_per_system
-    )
 
     metadata = {
-        "n_atoms_per_system": n_atoms_per_system,
-        "atom_to_system": atom_to_system,
         "batch_size": len(batch),
     }
 

@@ -6,8 +6,8 @@ with dict_trainer. The old multi-model CLI infrastructure (cli/, utils/, etc.)
 has been removed.
 
 To train PET models, use dict_trainer directly:
-    from metatrain.pet.dict_trainer import DictTrainer
-    trainer = DictTrainer(...)
+    from metatrain.pet.dict_trainer import Trainer
+    trainer = Trainer(...)
     trainer.train(...)
 
 Or see: src/metatrain/pet/tests/test_dict_training.py for examples.

@@ -15,9 +15,9 @@ import tempfile
 from pathlib import Path
 
 from metatrain.pet import PET
-from metatrain.pet.dict_trainer import DictTrainer
-from metatrain.pet.modules.simple_structures import prepare_batch_full, SimpleSystem
-from metatrain.pet.dict_trainer_utils import (
+from metatrain.pet.trainer import Trainer
+from metatrain.pet.modules.simple_structures import prepare_batch_full, System
+from metatrain.pet.utils import (
     compute_loss_dict,
     RMSEAccumulatorDict,
     MAEAccumulatorDict,
@@ -31,12 +31,12 @@ def create_simple_system(n_atoms=5):
     cell = torch.eye(3, dtype=torch.float64) * 10.0
     pbc = torch.tensor([True, True, True], dtype=torch.bool)
 
-    return SimpleSystem(positions, types, cell, pbc)
+    return System(positions, types, cell, pbc)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_dict_forward_pass(device):
-    """Test that forward_dict() runs without errors."""
+    """Test that forward() runs without errors."""
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA not available")
 
@@ -65,7 +65,7 @@ def test_dict_forward_pass(device):
 
     # Forward pass
     with torch.no_grad():
-        predictions = model.forward_dict(batch, output_list=["energy"])
+        predictions = model.forward(batch, output_list=["energy"])
 
     # Check output format
     assert "energy" in predictions
@@ -190,7 +190,7 @@ def test_backward_pass():
     batch = prepare_batch_full(systems, model=model, cutoff_radius=5.0)
 
     # Forward pass
-    predictions = model.forward_dict(batch, output_list=["energy"])
+    predictions = model.forward(batch, output_list=["energy"])
 
     # Create fake targets
     targets = {

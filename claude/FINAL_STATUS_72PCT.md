@@ -71,7 +71,7 @@ Files needing updates:
 from metatrain.pet.modules.simple_structures import prepare_batch_full
 
 batch = prepare_batch_full(
-    systems_data,  # List of SimpleSystem or dicts
+    systems_data,  # List of System or dicts
     cutoff=5.0,
     cutoff_width=0.5,
     cutoff_function="ShiftedCosine",

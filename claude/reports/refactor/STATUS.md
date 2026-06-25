@@ -30,7 +30,7 @@
 ### Phase 3: Simplify Data Structures (IN PROGRESS - 40%)
 
 #### Completed:
-1. ✅ Created `SimpleSystem` dataclass in `simple_structures.py`
+1. ✅ Created `System` dataclass in `simple_structures.py`
 2. ✅ Designed `prepare_batch()` function signature
 3. ✅ Launched 6 parallel analysis/implementation agents
 
@@ -54,7 +54,7 @@
    - Output: `PHASE3_MODEL_REFACTORING_PLAN.md`
 
 5. **Agent af6f14f5e9d539d73**: Dataloader simplification plan
-   - Planning ASE → SimpleSystem conversion
+   - Planning ASE → System conversion
    - Planning target dict structure
    - Output: `PHASE3_DATALOADER_PLAN.md`
 
@@ -170,7 +170,7 @@
 
 ## Decision Log
 
-### Why SimpleSystem dataclass over dict?
+### Why System dataclass over dict?
 - Type hints for clarity
 - IDE support
 - Validation in __post_init__

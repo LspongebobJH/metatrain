@@ -57,7 +57,7 @@ print("\n" + "="*80)
 print("HYPOTHESIS 2: Database connection/caching issues")
 print("="*80)
 print("""
-AseDBDataset from fairchem uses an ASE database connection. Potential issues:
+AseDBDatasetCustomized from fairchem uses an ASE database connection. Potential issues:
 
 1. **Database file handle exhaustion**: If using num_workers > 0, each worker process
    opens its own database connection. At epoch boundaries, if workers are not properly
@@ -118,7 +118,7 @@ print("""
 2. **Add detailed logging**: Log the first few batch indices at the start of each epoch
    to verify the shuffle is working as expected
 
-3. **Check database connection state**: Add logging in AseDBDataset.get_atoms() to
+3. **Check database connection state**: Add logging in AseDBDatasetCustomized.get_atoms() to
    verify the database connection is healthy across epochs
 
 4. **Compare batch statistics**: Log mean/std of forces for first batch of each epoch

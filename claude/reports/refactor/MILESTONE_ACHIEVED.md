@@ -42,8 +42,8 @@ This function is THE bottleneck that converts input data into the format PET mod
 - Clean package structure
 
 #### ✅ Phase 3: Data Structures (90%)
-- ✅ SimpleSystem dataclass designed
-- ✅ SimpleAseDBDataset implemented
+- ✅ System dataclass designed
+- ✅ AseDBDataset implemented
 - ✅ **prepare_batch_full() implemented** ⭐⭐⭐
 - ✅ Test framework created
 - ⏸️ Model.py modifications (10% remaining)
@@ -102,7 +102,7 @@ The **hardest algorithmic work** (batch preparation with NEF layout, adaptive cu
 ### prepare_batch_full() Features
 
 **Inputs:**
-- List of SimpleSystem or dict (flexible)
+- List of System or dict (flexible)
 - Cutoff parameters
 - Species mapping
 - Optional adaptive cutoff

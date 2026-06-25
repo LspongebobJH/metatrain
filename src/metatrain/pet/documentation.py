@@ -74,12 +74,6 @@ from metatrain.pet.modules.finetuning import FinetuneHypers, NoFinetuneHypers
 
 # TrainerHypers still uses these stubs, but dict_trainer doesn't use TrainerHypers
 # These are only kept for documentation purposes
-from metatrain.pet.minimal_utils import (
-    FixedCompositionWeights,
-    LossSpecification,
-    FixedScalerWeights,
-)
-
 
 class ModelHypers(TypedDict):
     """Hyperparameters for the PET model."""
@@ -211,7 +205,7 @@ class TrainerHypers(TypedDict):
     no validation will be conducted.
     """
 
-    atomic_baseline: FixedCompositionWeights = {}
+    atomic_baseline: dict = {}
     """The baselines for each target.
 
     By default, ``metatrain`` will fit a linear model (:class:`CompositionModel
@@ -259,7 +253,7 @@ class TrainerHypers(TypedDict):
 
     See also :ref:`scale-targets`.
     """
-    fixed_scaling_weights: FixedScalerWeights = {}
+    fixed_scaling_weights: dict = {}
     """Weights for target scaling.
 
     This is passed to the ``fixed_weights`` argument of
@@ -277,7 +271,7 @@ class TrainerHypers(TypedDict):
     """Log per-block error."""
     grad_clip_norm: float = 1.0
     """Maximum gradient norm value."""
-    loss: str | dict[str, LossSpecification | str] = "mse"
+    loss: str | dict[str, dict | str] = "mse"
     """This section describes the loss function to be used. See the
     :ref:`loss-functions` for more details."""
     batch_atom_bounds: list[Optional[int]] = [None, None]

@@ -22,9 +22,9 @@ from metatrain.pet.trainer import Trainer
 import torch
 from metatrain.pet import PET
 from metatrain.pet.dict_trainer import DictTrainer
-from metatrain.utils.data.simple_ase_dataloader import SimpleAseDBDataset
+from metatrain.utils.data.simple_ase_dataloader import AseDBDataset
 
-# Data loading uses SimpleSystem (positions, types, cell, pbc)
+# Data loading uses System (positions, types, cell, pbc)
 # Training uses forward_dict() → Dict[str, Dict[str, torch.Tensor]]
 # Loss computation uses pure PyTorch
 ```
@@ -80,11 +80,11 @@ dataset = Dataset(systems, targets)
 
 **New:**
 ```python
-from metatrain.utils.data.simple_ase_dataloader import SimpleAseDBDataset, simple_collate_fn
+from metatrain.utils.data.simple_ase_dataloader import AseDBDataset, simple_collate_fn
 from torch.utils.data import DataLoader
 
 # Create dataset
-dataset = SimpleAseDBDataset(
+dataset = AseDBDataset(
     path="train.db",
     target_config={
         "energy": TargetInfo(quantity="energy", unit="eV"),
@@ -220,7 +220,7 @@ from torch.utils.data import DataLoader
 from metatrain.pet import PET
 from metatrain.pet.dict_trainer import DictTrainer
 from metatrain.utils.data.simple_ase_dataloader import (
-    SimpleAseDBDataset,
+    AseDBDataset,
     simple_collate_fn,
 )
 from metatrain.utils.data import TargetInfo
@@ -232,8 +232,8 @@ targets = {
 }
 
 # 2. Create datasets
-train_dataset = SimpleAseDBDataset("train.db", targets)
-val_dataset = SimpleAseDBDataset("val.db", targets)
+train_dataset = AseDBDataset("train.db", targets)
+val_dataset = AseDBDataset("val.db", targets)
 
 # 3. Create loaders
 train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True, collate_fn=simple_collate_fn)
@@ -301,7 +301,7 @@ You can gradually migrate:
 **Solution:** Make sure you're using the updated `model.py` with dict-based methods.
 
 ### Issue: Data format mismatch
-**Solution:** Use `SimpleAseDBDataset` and `simple_collate_fn` for dict-based data loading.
+**Solution:** Use `AseDBDataset` and `simple_collate_fn` for dict-based data loading.
 
 ### Issue: Loss computation fails
 **Solution:** Ensure predictions and targets have matching keys and tensor shapes.

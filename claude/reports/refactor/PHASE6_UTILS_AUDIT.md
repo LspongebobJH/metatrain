@@ -101,7 +101,7 @@ class PET(torch.nn.Module):
 ### 2. data/ - Simplify TensorMap usage
 
 **Files to modify**:
-- `ase_db_datasets.py` - Return SimpleSystem instead of metatomic.System
+- `ase_db_datasets.py` - Return System instead of metatomic.System
 - `dataset.py` - Update collate functions
 - `target_info.py` - Simplify target metadata
 - `atomic_basis_helpers.py` - Remove TensorMap operations
@@ -167,7 +167,7 @@ rm src/metatrain/utils/errors.py  # check first
 
 ### Phase 6A: Critical Simplifications
 1. **abc.py** - Remove ModelInterface (HIGH IMPACT)
-2. **data/ase_db_datasets.py** - Return SimpleSystem
+2. **data/ase_db_datasets.py** - Return System
 3. **scaler/** - Work with dicts
 
 ### Phase 6B: Component Simplifications

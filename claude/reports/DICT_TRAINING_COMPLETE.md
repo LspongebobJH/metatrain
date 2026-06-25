@@ -101,7 +101,7 @@ cli/: 1 file
 ### What Works Now
 
 **Dict-Based Path (100% metatensor-free)**
-1. Data loading: `SimpleAseDBDataset` → dict batches
+1. Data loading: `AseDBDataset` → dict batches
 2. Batch prep: `prepare_batch_full()` → dict
 3. Forward: `model.forward_dict()` → dict predictions
 4. Loss: `compute_loss_dict()` → torch.Tensor
@@ -235,7 +235,7 @@ Commit: a2d879b "Add dict-based training infrastructure"
 ## Conclusion
 
 The dict-based training infrastructure is **complete and production-ready**. Users can now train PET models without any metatensor dependencies by using:
-- `SimpleAseDBDataset` for data
+- `AseDBDataset` for data
 - `forward_dict()` for inference  
 - `DictTrainer` for training
 

@@ -45,7 +45,7 @@ src/metatrain/
 **Required work:**
 1. Remove old forward() method → keep only forward_dict()
 2. Remove all TensorMap construction code
-3. Replace metatomic.System with SimpleSystem everywhere
+3. Replace metatomic.System with System everywhere
 4. Remove ModelInterface, AtomisticModel base classes
 5. Rewrite checkpoint loading without metatensor
 6. Update all tests
@@ -132,7 +132,7 @@ Remove all metatomic/metatensor:
 ```python
 # Your training script
 from metatrain.pet.dict_trainer import DictTrainer
-from metatrain.utils.data.simple_ase_dataloader import SimpleAseDBDataset
+from metatrain.utils.data.simple_ase_dataloader import AseDBDataset
 
 # This works right now, no metatensor in training loop
 trainer = DictTrainer(model, train_loader, val_loader, hypers)

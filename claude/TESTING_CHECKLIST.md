@@ -15,7 +15,7 @@
 # Test that model can be imported
 from metatrain.pet.model import PET
 from metatrain.pet.dict_trainer import DictTrainer
-from metatrain.pet.ase_dataloader import SimpleAseDBDataset
+from metatrain.pet.ase_dataloader import AseDBDataset
 ```
 
 **Potential issues:**

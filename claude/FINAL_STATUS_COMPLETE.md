@@ -132,7 +132,7 @@ $ wc -l src/metatrain/pet/model.py
 ```python
 from metatrain.pet.model import PET
 from metatrain.pet.dict_trainer import DictTrainer
-from metatrain.pet.ase_dataloader import SimpleAseDBDataset
+from metatrain.pet.ase_dataloader import AseDBDataset
 
 # Initialize model
 model = PET(
@@ -141,7 +141,7 @@ model = PET(
 )
 
 # Create dataloaders
-train_dataset = SimpleAseDBDataset("train.db", targets={"energy": ...})
+train_dataset = AseDBDataset("train.db", targets={"energy": ...})
 train_loader = DataLoader(train_dataset, batch_size=32)
 
 # Train with DDP

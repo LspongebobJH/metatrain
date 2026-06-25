@@ -8,8 +8,8 @@ import torch
 import sys
 
 from metatrain.pet import PET
-from metatrain.pet.modules.simple_structures import prepare_batch_full, SimpleSystem
-from metatrain.pet.dict_trainer_utils import (
+from metatrain.pet.modules.simple_structures import prepare_batch_full, System
+from metatrain.pet.utils import (
     compute_loss_dict,
     RMSEAccumulatorDict,
     MAEAccumulatorDict,
@@ -23,11 +23,11 @@ def create_simple_system(n_atoms=5):
     cell = torch.eye(3, dtype=torch.float64) * 10.0
     pbc = torch.tensor([True, True, True], dtype=torch.bool)
 
-    return SimpleSystem(positions, types, cell, pbc)
+    return System(positions, types, cell, pbc)
 
 
 def test_dict_forward_pass():
-    """Test that forward_dict() runs without errors."""
+    """Test that forward() runs without errors."""
     print("Test 1: Dict forward pass...")
 
     # Create model
@@ -54,7 +54,7 @@ def test_dict_forward_pass():
 
     # Forward pass
     with torch.no_grad():
-        predictions = model.forward_dict(batch, output_list=["energy"])
+        predictions = model.forward(batch, output_list=["energy"])
 
     # Check output format
     assert "energy" in predictions, "Missing 'energy' in predictions"
@@ -62,7 +62,7 @@ def test_dict_forward_pass():
     assert "samples" in predictions["energy"], "Missing 'samples' in predictions['energy']"
     assert predictions["energy"]["values"].shape[0] == 3, f"Expected 3 systems, got {predictions['energy']['values'].shape[0]}"
 
-    print("✅ Test 1 passed: forward_dict() works")
+    print("✅ Test 1 passed: forward() works")
 
 
 def test_dict_loss_computation():
@@ -197,7 +197,7 @@ def test_backward_pass():
     batch = prepare_batch_full(systems, model=model, cutoff_radius=5.0)
 
     # Forward pass
-    predictions = model.forward_dict(batch, output_list=["energy"])
+    predictions = model.forward(batch, output_list=["energy"])
 
     # Create fake targets
     targets = {

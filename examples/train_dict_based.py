@@ -9,9 +9,9 @@ from pathlib import Path
 from torch.utils.data import DataLoader
 
 from metatrain.pet import PET
-from metatrain.pet.dict_trainer import DictTrainer
+from metatrain.pet.trainer import Trainer
 from metatrain.utils.data.simple_ase_dataloader import (
-    SimpleAseDBDataset,
+    AseDBDatasetCustomized,
     simple_collate_fn,
 )
 from metatrain.utils.data import TargetInfo
@@ -27,12 +27,12 @@ def train_pet_dict_based():
     }
 
     # 2. Create datasets
-    train_dataset = SimpleAseDBDataset(
+    train_dataset = AseDBDatasetCustomized(
         path="path/to/train.db",
         target_config=targets,
     )
 
-    val_dataset = SimpleAseDBDataset(
+    val_dataset = AseDBDatasetCustomized(
         path="path/to/val.db",
         target_config=targets,
     )
@@ -80,7 +80,7 @@ def train_pet_dict_based():
         "checkpoint_dir": "checkpoints",
     }
 
-    trainer = DictTrainer(
+    trainer = Trainer(
         model=model,
         train_loader=train_loader,
         val_loader=val_loader,
@@ -122,7 +122,7 @@ def inference_example():
 
     # Forward pass
     with torch.no_grad():
-        predictions = model.forward_dict(
+        predictions = model.forward(
             batch,
             output_list=["energy", "forces"],
         )

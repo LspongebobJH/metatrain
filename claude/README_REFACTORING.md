@@ -28,8 +28,8 @@ Successfully completed large-scale refactoring of metatrain codebase, creating a
 - **Deleted**: 245 files, 46,280 lines
 
 ### 2. Critical Implementations
-- ✅ `SimpleSystem` dataclass (replaces metatomic.System)
-- ✅ `SimpleAseDBDataset` (replaces TensorMap-based loader)
+- ✅ `System` dataclass (replaces metatomic.System)
+- ✅ `AseDBDataset` (replaces TensorMap-based loader)
 - ✅ `prepare_batch_full()` (pure PyTorch batch prep) ⭐⭐⭐
 - ✅ `forward_dict()` (dict-based forward pass) ⭐⭐⭐
 - ✅ `DictTrainer` (complete training loop) ⭐⭐⭐
@@ -171,7 +171,7 @@ acdbb15 Phase 3 progress: Analysis complete, implementation in progress
 
 ## Technical Notes
 
-### SimpleSystem Design
+### System Design
 Replaces `metatomic.System` with a simple dataclass containing:
 - positions, types, cell, pbc (basic structure)
 - Optional: neighbor_pairs, neighbor_shifts (precomputed)
@@ -188,7 +188,7 @@ Complete reimplementation preserving:
 
 ### Data Flow
 ```
-ASE DB → SimpleSystem → prepare_batch_full() → Dict[str, Tensor]
+ASE DB → System → prepare_batch_full() → Dict[str, Tensor]
     ↓
 PET model (dict in, dict out)
     ↓

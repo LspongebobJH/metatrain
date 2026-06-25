@@ -2,9 +2,9 @@
 Dict-based trainer for PET model - completely removes metatensor dependencies.
 
 This is a simplified trainer that works with:
-- SimpleAseDBDataset for data loading
+- AseDBDatasetCustomized for data loading
 - prepare_batch_full() for batch preparation
-- forward_dict() for model forward pass
+- forward() for model forward pass
 - Dict[str, torch.Tensor] format throughout
 
 No TensorMap, no TensorBlock, no Labels - pure PyTorch.
@@ -22,12 +22,13 @@ from torch.optim.lr_scheduler import LambdaLR
 
 from .minimal_utils import TargetInfo
 from .modules.simple_structures import prepare_batch_full
-from .dict_trainer_utils import (
+from .utils import (
     evaluate_model_dict,
     compute_loss_dict,
     RMSEAccumulatorDict,
     MAEAccumulatorDict,
 )
+from .model import PET
 
 ROOT_LOGGER = logging.getLogger(__name__)
 
@@ -62,7 +63,7 @@ def get_cosine_schedule_with_warmup(
     return LambdaLR(optimizer, lr_lambda)
 
 
-class DictTrainer:
+class Trainer:
     """
     Simplified dict-based trainer for PET model.
 
@@ -72,7 +73,7 @@ class DictTrainer:
 
     def __init__(
         self,
-        model,
+        model: PET,
         train_loader: DataLoader,
         optimizer: Optional[torch.optim.Optimizer] = None,
         scheduler: Optional[LambdaLR] = None,
@@ -83,14 +84,14 @@ class DictTrainer:
         Initialize the trainer.
 
         Args:
-            model: PET model with forward_dict() method
+            model: PET model with forward() method
             train_loader: Training data loader
             optimizer: Optimizer (if None, creates Adam)
             scheduler: Learning rate scheduler (optional)
             device: Device to train on
             hypers: Training hyperparameters
         """
-        self.model = model.to(device)
+        self.model: PET = model.to(device)
         self.train_loader = train_loader
         self.device = device
 
@@ -132,7 +133,7 @@ class DictTrainer:
         # Create checkpoint directory
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-        ROOT_LOGGER.info(f"DictTrainer initialized on {device}")
+        ROOT_LOGGER.info(f"Trainer initialized on {device}")
         ROOT_LOGGER.info(f"Training for {self.num_epochs} epochs")
         ROOT_LOGGER.info(f"Learning rate: {self.learning_rate}")
 
@@ -170,7 +171,7 @@ class DictTrainer:
             )
 
             # Forward pass
-            predictions = self.model.forward_dict(
+            predictions = self.model.forward(
                 batch_dict,
                 output_list=list(targets.keys()),
             )
@@ -278,8 +279,6 @@ class DictTrainer:
             "model_state_dict": self.model.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "scheduler_state_dict": self.scheduler.state_dict(),
-            "val_loss": val_loss,
-            "best_val_loss": self.best_val_loss,
         }
 
         # Save regular checkpoint

@@ -54,7 +54,7 @@ Trainer processes TensorMap for loss computation
 #### Target: Simple Python dict or dataclass
 ```python
 @dataclass
-class SimpleSystem:
+class System:
     positions: torch.Tensor  # [n_atoms, 3]
     types: torch.Tensor      # [n_atoms] (atomic numbers)
     cell: torch.Tensor       # [3, 3]
@@ -127,7 +127,7 @@ def systems_to_batch(
 #### Target: prepare_batch()
 ```python
 def prepare_batch(
-    systems: List[SimpleSystem],  # or List[Dict]
+    systems: List[System],  # or List[Dict]
     cutoff: float,
     ...
 ) -> Dict[str, torch.Tensor]:
@@ -261,11 +261,11 @@ These utils are needed by PET and should be kept:
 - Will capture current I/O behavior
 
 ### Step 2: Define Simple Data Structures
-- Create `simple_structures.py` with SimpleSystem dataclass
-- Create conversion utilities (ASE → SimpleSystem)
+- Create `simple_structures.py` with System dataclass
+- Create conversion utilities (ASE → System)
 
 ### Step 3: Modify structures.py
-- Rewrite systems_to_batch() to use SimpleSystem
+- Rewrite systems_to_batch() to use System
 - Return dict instead of tuple
 - Test output equivalence
 
@@ -276,7 +276,7 @@ These utils are needed by PET and should be kept:
 - Test output equivalence
 
 ### Step 5: Modify Dataloader
-- Update ASELMDB to return SimpleSystem
+- Update ASELMDB to return System
 - Remove TensorMap targets
 - Test batch equivalence
 

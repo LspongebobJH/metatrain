@@ -64,7 +64,7 @@ Once tests pass, you can deploy:
 ```python
 # Your production training script
 from metatrain.pet.dict_trainer import DictTrainer
-from metatrain.utils.data.simple_ase_dataloader import SimpleAseDBDataset
+from metatrain.utils.data.simple_ase_dataloader import AseDBDataset
 
 # Use dict trainer instead of old Trainer
 trainer = DictTrainer(

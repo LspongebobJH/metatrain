@@ -17,84 +17,79 @@ from ase.units import GPa
 
 def evaluate_model_dict(
     model,
-    batch: Dict[str, torch.Tensor],
-    targets: Dict[str, Dict[str, torch.Tensor]],
-    is_training: bool = True,
+    systems,
+    targets: Dict[str, TargetInfo],
+    is_training: bool,
 ) -> Dict[str, Dict[str, torch.Tensor]]:
     """
-    Evaluate model using dict-based forward pass.
+    Dict-based version of evaluate_model.
 
-    Args:
-        model: PET model with forward_dict() method
-        batch: Batch dictionary from prepare_batch_full()
-        targets: Dict of target tensors with gradient info
-        is_training: Whether in training mode
+    Uses model.forward() instead of model.forward().
 
-    Returns:
-        Dict[str, Dict[str, torch.Tensor]] with predictions
+    :param model: Model with forward() method
+    :param systems: List of systems or pre-batched dict
+    :param targets: Target info dict
+    :param is_training: Whether in training mode
+    :return: Dict mapping target names to prediction dicts
     """
-    # Determine which outputs to compute based on targets
-    output_list = []
-    for target_name in targets.keys():
-        # Extract base target name (remove gradient suffix)
-        if "_positions_gradients" in target_name:
-            base_name = target_name.replace("_positions_gradients", "")
-            if base_name not in output_list:
-                output_list.append(base_name)
-        elif "_strain_gradients" in target_name:
-            base_name = target_name.replace("_strain_gradients", "")
-            if base_name not in output_list:
-                output_list.append(base_name)
-        else:
-            if target_name not in output_list:
-                output_list.append(target_name)
+    # Convert TargetInfo dict to ModelOutput dict
+    from metatomic.torch import ModelOutput
 
-    # Forward pass
-    predictions = model.forward_dict(batch, output_list)
+    outputs = {}
+    for name, target_info in targets.items():
+        # Create ModelOutput from TargetInfo
+        outputs[name] = ModelOutput(
+            quantity=name,
+            unit=target_info.unit,
+            per_atom=target_info.per_atom,
+        )
+
+    # Set model mode
+    if is_training:
+        model.train()
+    else:
+        model.eval()
+
+    # Call forward
+    with torch.set_grad_enabled(is_training):
+        predictions = model.forward(
+            systems=systems,
+            outputs=outputs,
+            selected_atoms=None,
+        )
 
     return predictions
 
 
 def compute_loss_dict(
     predictions: Dict[str, Dict[str, torch.Tensor]],
-    targets: Dict[str, Dict[str, torch.Tensor]],
+    targets: Dict[str, torch.Tensor],
     loss_weights: Optional[Dict[str, float]] = None,
-) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+) -> torch.Tensor:
     """
-    Compute MSE loss between predictions and targets.
+    Simple MSE loss for dict-based predictions.
 
-    Args:
-        predictions: Model predictions
-        targets: Ground truth targets
-        loss_weights: Optional weights for each target
-
-    Returns:
-        (total_loss, loss_dict) where loss_dict contains per-target losses
+    :param predictions: Dict of prediction dicts
+    :param targets: Dict of target tensors
+    :param loss_weights: Optional weights per target
+    :return: Scalar loss
     """
     if loss_weights is None:
-        loss_weights = {key: 1.0 for key in targets.keys()}
+        loss_weights = {k: 1.0 for k in predictions.keys()}
 
-    total_loss = torch.tensor(0.0, device=next(iter(predictions.values()))["values"].device)
-    loss_dict = {}
-
-    for target_name, target_data in targets.items():
-        if target_name not in predictions:
+    total_loss = 0.0
+    for name in predictions.keys():
+        if name not in targets:
             continue
 
-        pred_data = predictions[target_name]
+        pred_values = predictions[name]["values"]
+        target_values = targets[name]
 
-        # Compute MSE
-        diff = pred_data["values"] - target_data["values"]
-        mse = torch.mean(diff ** 2)
+        # Simple MSE
+        loss = ((pred_values - target_values) ** 2).mean()
+        total_loss = total_loss + loss_weights.get(name, 1.0) * loss
 
-        weight = loss_weights.get(target_name, 1.0)
-        weighted_loss = weight * mse
-
-        total_loss = total_loss + weighted_loss
-        loss_dict[target_name] = weighted_loss.detach()
-
-    return total_loss, loss_dict
-
+    return total_loss
 
 class RMSEAccumulatorDict:
     """

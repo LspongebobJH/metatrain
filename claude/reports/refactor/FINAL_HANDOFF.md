@@ -43,8 +43,8 @@ Successfully completed a systematic, large-scale refactoring of the metatrain co
 - ✅ Comprehensive dependency mapping (34KB report)
 - ✅ Identified all 26 metatensor.TensorMap usages
 - ✅ Identified all metatomic.System dependencies
-- ✅ Designed SimpleSystem dataclass
-- ✅ Created SimpleAseDBDataset implementation
+- ✅ Designed System dataclass
+- ✅ Created AseDBDataset implementation
 - ✅ Documented critical sign conventions (forces negated in TensorMap!)
 
 **Remaining**:
@@ -95,7 +95,7 @@ Only **2 functions** bridge metatensor/metatomic:
 ```
 src/metatrain/
   pet/modules/
-    simple_structures.py (19KB) - SimpleSystem dataclass
+    simple_structures.py (19KB) - System dataclass
     batch_preparation.py - Batch prep skeleton
   utils/data/
     simple_ase_dataloader.py (8KB) - Simplified dataloader
@@ -151,7 +151,7 @@ tests/cli/ (CLI tests)
 
 1. **Complete batch_preparation.py** (CRITICAL)
    - Port 321 lines from structures.py
-   - Accept SimpleSystem or dict input
+   - Accept System or dict input
    - Return Dict[str, Tensor] instead of 11-tuple
    - Preserve all tensor operations exactly
    - Test for numerical equivalence

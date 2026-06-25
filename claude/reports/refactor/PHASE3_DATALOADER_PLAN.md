@@ -129,10 +129,10 @@ TensorMap(
 ```
 ASE DB File
     ↓
-SimpleAseDBDataset.__getitem__(idx)
+AseDBDataset.__getitem__(idx)
     ↓
 1. Load ASE Atoms object
-2. Extract positions, types, cell, pbc → SimpleSystem dataclass
+2. Extract positions, types, cell, pbc → System dataclass
 3. Build target dict directly from atoms.calc.results
     - energy: scalar tensor
     - forces: [n_atoms, 3] tensor (if requested)
@@ -140,7 +140,7 @@ SimpleAseDBDataset.__getitem__(idx)
     ↓
 Return dict:
 {
-    "system": SimpleSystem,
+    "system": System,
     "targets": {
         "energy": tensor,
         "forces": tensor,  # optional
@@ -192,7 +192,7 @@ No unpacking needed - direct tensor access
 
 ## 3. Implementation Plan
 
-### 3.1 Create SimpleAseDBDataset
+### 3.1 Create AseDBDataset
 
 **File**: `src/metatrain/utils/data/simple_ase_db.py` (new file)
 
@@ -204,7 +204,7 @@ No unpacking needed - direct tensor access
 4. **Remove gradient attachment logic**: Forces/stress are separate dict entries
 
 ```python
-class SimpleAseDBDataset(AseDBDataset):
+class AseDBDataset(AseDBDataset):
     """
     Simplified ASE DB dataset that returns plain tensors instead of TensorMaps.
     """
@@ -231,15 +231,15 @@ class SimpleAseDBDataset(AseDBDataset):
         
         Returns:
             {
-                "system": SimpleSystem with neighbor list,
+                "system": System with neighbor list,
                 "targets": dict of tensors,
                 "metadata": dict with auxiliary info
             }
         """
         atoms = self.get_atoms(idx)
         
-        # Convert to SimpleSystem
-        system = SimpleSystem(
+        # Convert to System
+        system = System(
             positions=torch.tensor(atoms.positions, dtype=torch.float64),
             types=torch.tensor(atoms.numbers, dtype=torch.long),
             cell=torch.tensor(atoms.cell.array, dtype=torch.float64),
@@ -303,11 +303,11 @@ def simple_collate_fn(batch: List[dict]) -> dict:
     Collate a batch of samples into a single dictionary.
     
     Args:
-        batch: List of dicts from SimpleAseDBDataset.__getitem__
+        batch: List of dicts from AseDBDataset.__getitem__
     
     Returns:
         {
-            "systems": List[SimpleSystem],  # Each with neighbor list
+            "systems": List[System],  # Each with neighbor list
             "targets": {
                 "energy": [batch_size] tensor,
                 "forces": [total_atoms, 3] tensor,
@@ -476,7 +476,7 @@ Current TensorMap metadata that **IS NOT** used by PET:
 
 ## 5. Testing Strategy
 
-### 5.1 Unit Tests for SimpleAseDBDataset
+### 5.1 Unit Tests for AseDBDataset
 
 **File**: `tests/utils/data/test_simple_ase_db.py`
 
@@ -505,7 +505,7 @@ Tests needed:
 
 Test workflow:
 1. Create small ASE DB with 3-5 structures
-2. Load with SimpleAseDBDataset
+2. Load with AseDBDataset
 3. Create DataLoader with simple_collate_fn
 4. Iterate one batch
 5. Verify batch can be fed to PET model forward()
@@ -532,7 +532,7 @@ def test_equivalence():
     old_forces = -old_sample.energy.block().gradient("positions").values  # Note negation
     
     # Load with new dataloader
-    new_dataset = SimpleAseDBDataset(...)
+    new_dataset = AseDBDataset(...)
     new_sample = new_dataset[0]
     new_energy = new_sample["targets"]["energy"]
     new_forces = new_sample["targets"]["forces"]
@@ -548,7 +548,7 @@ def test_equivalence():
 
 ### 6.1 Implementation Order
 
-- [ ] **Step 1**: Create SimpleAseDBDataset class
+- [ ] **Step 1**: Create AseDBDataset class
 - [ ] **Step 2**: Create simple_collate_fn function
 - [ ] **Step 3**: Create simple_collate_fn_with_nl wrapper
 - [ ] **Step 4**: Write unit tests for dataset
@@ -614,7 +614,7 @@ def test_equivalence():
 ### 8.2 Developer Documentation
 
 Update developer docs to explain:
-1. New SimpleAseDBDataset class
+1. New AseDBDataset class
 2. Dict-based target format
 3. How to access targets in model/trainer
 4. Migration guide from old TensorMap-based code
@@ -622,7 +622,7 @@ Update developer docs to explain:
 ### 8.3 Code Comments
 
 Add comprehensive docstrings to:
-1. SimpleAseDBDataset.__getitem__
+1. AseDBDataset.__getitem__
 2. simple_collate_fn
 3. Index mapping tensor definitions
 4. Sign convention explanations
@@ -675,7 +675,7 @@ After dataloader simplification is complete:
 
 This refactoring is complete when:
 
-1. ✅ SimpleAseDBDataset loads all targets correctly
+1. ✅ AseDBDataset loads all targets correctly
 2. ✅ simple_collate_fn batches correctly with proper index mappings
 3. ✅ Equivalence test passes (old vs new loaders give same tensors)
 4. ✅ Integration test passes (full training loop works)

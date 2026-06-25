@@ -88,10 +88,10 @@ Successfully created a **complete dict-based training infrastructure** that prov
 from torch.utils.data import DataLoader
 from metatrain.pet import PET
 from metatrain.pet.dict_trainer import DictTrainer
-from metatrain.utils.data.simple_ase_dataloader import SimpleAseDBDataset, simple_collate_fn
+from metatrain.utils.data.simple_ase_dataloader import AseDBDataset, simple_collate_fn
 
 # 1. Create dataset
-dataset = SimpleAseDBDataset("train.db", target_config)
+dataset = AseDBDataset("train.db", target_config)
 loader = DataLoader(dataset, batch_size=32, collate_fn=simple_collate_fn)
 
 # 2. Create model
@@ -136,7 +136,7 @@ trainer.train()
 
 ### ✅ Dict-Based Path (100% metatensor-free)
 
-1. **Data:** `SimpleAseDBDataset` → dict batches
+1. **Data:** `AseDBDataset` → dict batches
 2. **Batch prep:** `prepare_batch_full()` → dict  
 3. **Forward:** `model.forward_dict()` → dict predictions
 4. **Loss:** `compute_loss_dict()` → torch.Tensor

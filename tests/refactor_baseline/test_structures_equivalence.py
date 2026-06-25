@@ -14,16 +14,16 @@ from metatrain.pet.modules.structures import systems_to_batch
 from metatomic.torch import System, NeighborListOptions
 
 # Import the new simplified function
-from metatrain.pet.modules.simple_structures import prepare_batch_full, SimpleSystem
+from metatrain.pet.modules.simple_structures import prepare_batch_full, System
 
 
-def metatomic_system_to_simple_system(system: System, neighbor_list_options: NeighborListOptions) -> SimpleSystem:
-    """Convert a metatomic System to SimpleSystem."""
+def metatomic_system_to_simple_system(system: System, neighbor_list_options: NeighborListOptions) -> System:
+    """Convert a metatomic System to System."""
     # Get the neighbor list
     nl = system.get_neighbor_list(neighbor_list_options)
     nl_values = nl.samples.values  # [n_edges, 5]: [center, neighbor, shift_x, shift_y, shift_z]
 
-    return SimpleSystem(
+    return System(
         positions=system.positions,
         types=system.types,
         cell=system.cell,

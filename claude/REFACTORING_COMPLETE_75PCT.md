@@ -35,7 +35,7 @@ Successfully refactored 75% of the metatrain codebase to simplify it for PET-onl
 
 **2. Backward Compatibility** ✅
 - Model still accepts `metatomic.System` (old format)
-- Also accepts `SimpleSystem` (new format)
+- Also accepts `System` (new format)
 - Also accepts pre-batched dicts (most efficient)
 - Existing training scripts work without changes
 
@@ -51,7 +51,7 @@ Successfully refactored 75% of the metatrain codebase to simplify it for PET-onl
 ### Data Flow (Current)
 
 ```
-Input: metatomic.System / SimpleSystem / Dict
+Input: metatomic.System / System / Dict
     ↓
 systems_to_batch_compatible()  [Pure PyTorch internally]
     ↓
@@ -65,7 +65,7 @@ TensorMap outputs  [For compatibility]
 ### Data Flow (Target - 25% remaining)
 
 ```
-Input: SimpleSystem / Dict
+Input: System / Dict
     ↓
 prepare_batch_full()  [Pure PyTorch]
     ↓
@@ -80,7 +80,7 @@ Dict[str, Tensor] outputs  [Simplified]
 
 ### Created (NEW)
 - `src/metatrain/pet/modules/simple_structures.py` (616 lines) ⭐
-  - SimpleSystem dataclass
+  - System dataclass
   - prepare_batch_full() - Pure PyTorch batch prep
 
 - `src/metatrain/pet/modules/compatibility.py` (144 lines)
@@ -88,7 +88,7 @@ Dict[str, Tensor] outputs  [Simplified]
   - Bridge between old/new formats
 
 - `src/metatrain/utils/data/simple_ase_dataloader.py`
-  - SimpleAseDBDataset
+  - AseDBDataset
   - Dict-based targets
 
 - `tests/refactor_baseline/` (multiple files)

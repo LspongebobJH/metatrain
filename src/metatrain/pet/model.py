@@ -30,7 +30,6 @@ class PET(nn.Module):
 
     Args:
         hypers: Model hyperparameters
-        dataset_info: Dataset metadata (atomic types, targets)
     """
 
     NUM_FEATURE_TYPES: int = 2  # node + edge features
@@ -38,7 +37,6 @@ class PET(nn.Module):
     def __init__(
         self,
         hypers: Union[Dict[str, Any], ModelHypers],
-        dataset_info: Optional[DatasetInfo] = None
     ) -> None:
         super().__init__()
 
@@ -256,7 +254,7 @@ class PET(nn.Module):
         # self.scaler = None  # Removed
 
         # Compatibility module for systems_to_batch conversion
-        # Only used if forward_dict receives List[System] instead of dict
+        # Only used if forward receives List[System] instead of dict
         self.compatibility = None  # Will be lazy-initialized if needed
 
         logger.info("PET model initialized successfully")
@@ -272,55 +270,11 @@ class PET(nn.Module):
         """Return list of requested neighbor list options."""
         # Simple dict instead of NeighborListOptions
         return [{'cutoff': self.cutoff, 'full_list': True, 'strict': True}]
-        # merge old and new dataset info
-        merged_info = self.dataset_info.union(dataset_info)
-        new_atomic_types = [
-            at for at in merged_info.atomic_types if at not in self.atomic_types
-        ]
-        new_targets = {
-            key: value
-            for key, value in merged_info.targets.items()
-            if key not in self.dataset_info.targets
-        }
-        self.has_new_targets = len(new_targets) > 0
-
-        if len(new_atomic_types) > 0:
-            raise ValueError(
-                f"New atomic types found in the dataset: {new_atomic_types}. "
-                "The PET model does not support adding new atomic types."
-            )
-
-        # Modified dataset_info with the targets as they will be seen by PET
-        # during training.
-        train_dataset_info = self._train_dataset_info(dataset_info)
-
-        # register new outputs as new last layers
-        for target_name in new_targets:
-            self.target_names.append(target_name)
-            self._add_output(target_name, train_dataset_info.targets[target_name])
-
-        self.dataset_info = merged_info
-
-        # restart the composition and scaler models
-        self.additive_models[0] = self.additive_models[0].restart(
-            dataset_info=DatasetInfo(
-                length_unit=train_dataset_info.length_unit,
-                atomic_types=self.atomic_types,
-                targets={
-                    target_name: target_info
-                    for target_name, target_info in train_dataset_info.targets.items()
-                    if CompositionModel.is_valid_target(target_name, target_info)
-                },
-            ),
-        )
-        self.scaler = self.scaler.restart(train_dataset_info)
-
-        return self
 
     # === OLD METHODS REMOVED (forward, restart, export, etc.) ===
     # These methods used TensorMap/metatensor and are not needed for dict training
 
-    def forward_dict(
+    def forward(
         self,
         systems: Dict[str, torch.Tensor],
         outputs: Dict[str, Dict],
@@ -336,26 +290,9 @@ class PET(nn.Module):
         :param selected_atoms: Optional boolean mask [n_atoms] for atom selection
         :return: Dict mapping output names to prediction dicts
         """
-        # If systems is already a dict (from prepare_batch_full), use it
-        if isinstance(systems, dict):
-            batch_dict = systems
-            device = batch_dict["edge_vectors"].device
-        else:
-            # Convert systems to batch
-            device = systems[0].device if hasattr(systems[0], 'device') else systems[0].positions.device
-
-            nl_options = self.requested_neighbor_lists()[0]
-
-            batch_dict = self.compatibility.systems_to_batch_compatible(
-                systems,
-                nl_options,
-                self.atomic_types,
-                self.species_to_species_index,
-                self.cutoff_function,
-                self.cutoff_width,
-                self.num_neighbors_adaptive,
-                self.adaptive_cutoff_method,
-            )
+        batch_dict = systems
+        device = batch_dict["edge_vectors"].device
+        
 
         # Unpack batch dict
         element_indices_nodes = batch_dict["element_indices_nodes"]
@@ -371,8 +308,7 @@ class PET(nn.Module):
         return_dict: Dict[str, Dict[str, torch.Tensor]] = {}
 
         # Move labels to device if needed
-        if self.single_label.values.device != device:
-            self._move_labels_to_device(device)
+        self._move_labels_to_device(device)
 
         # Check if we need manual attention for double backward
         use_manual_attention = edge_vectors.requires_grad and self.training
@@ -1101,26 +1037,7 @@ class PET(nn.Module):
         model.additive_models[0].sync_tensor_maps()
         model.scaler.sync_tensor_maps()
 
-        # Loading the metadata from the checkpoint
-        model.metadata = merge_metadata(model.metadata, checkpoint.get("metadata"))
-
         return model
-
-    def export(self, metadata: Optional[Any] = None) -> Any:
-        """Legacy export method - not needed for dict-based training."""
-        raise NotImplementedError("Export to AtomisticModel not supported in standalone version")
-
-    def _train_dataset_info(self, dataset_info: DatasetInfo) -> DatasetInfo:
-        """Converts the original dataset info to one corresponding to what PET
-        will see during training, which depends on transforms applied to the
-        targets during data loading.
-
-        :param dataset_info: Original dataset info describing the targets as
-            they are in the raw data.
-        :return: Modified dataset info describing the targets as they will be
-            seen by PET during training.
-        """
-        return densify_atomic_basis_dataset_info(dataset_info)
 
     def _add_output(self, target_name: str, target_info: TargetInfo) -> None:
         """
@@ -1217,7 +1134,6 @@ class PET(nn.Module):
                 )
 
     def _move_labels_to_device(self, device: torch.device) -> None:
-        self.single_label = self.single_label.to(device)
         self.key_labels = {
             output_name: label.to(device)
             for output_name, label in self.key_labels.items()

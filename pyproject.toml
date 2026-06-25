@@ -24,6 +24,7 @@ dependencies = [
     "python-hostlist",
     "tqdm",
     "vesin >= 0.5.2", # Because of https://github.com/Luthaf/vesin/pull/119,
+    "fairchem-core==2.20.0",
 ]
 
 keywords = ["machine learning", "molecular modeling"]

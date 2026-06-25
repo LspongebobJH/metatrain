@@ -26,7 +26,7 @@ metatomic.System → metatensor.TensorMap → Complex abstractions
 
 **After**:
 ```
-SimpleSystem/dict → Pure PyTorch tensors → Efficient computation
+System/dict → Pure PyTorch tensors → Efficient computation
 ```
 
 **Impact**:
@@ -87,7 +87,7 @@ SimpleSystem/dict → Pure PyTorch tensors → Efficient computation
 
 **`systems_to_batch_compatible()` and `compatibility.py`**:
 - Accepts metatomic.System (old)
-- Accepts SimpleSystem (new)
+- Accepts System (new)
 - Accepts dict (new)
 - Returns dict (new format)
 - Unpacks to tuple for backward compat
@@ -96,7 +96,7 @@ SimpleSystem/dict → Pure PyTorch tensors → Efficient computation
 
 ### Data Loading Simplification
 
-**`SimpleAseDBDataset`**:
+**`AseDBDataset`**:
 - Dict-based targets
 - Positive force convention (physical)
 - No TensorMap overhead
@@ -141,7 +141,7 @@ SimpleSystem/dict → Pure PyTorch tensors → Efficient computation
 
 **Core Implementation**:
 - `src/metatrain/pet/modules/simple_structures.py` (616 lines) ⭐
-  - SimpleSystem dataclass
+  - System dataclass
   - prepare_batch_full() - Pure PyTorch batch prep
 
 - `src/metatrain/pet/modules/compatibility.py` (144 lines)
@@ -149,7 +149,7 @@ SimpleSystem/dict → Pure PyTorch tensors → Efficient computation
   - Bridge between old/new formats
 
 - `src/metatrain/utils/data/simple_ase_dataloader.py` (200+ lines)
-  - SimpleAseDBDataset
+  - AseDBDataset
   - Dict-based data loading
 
 **Testing**:

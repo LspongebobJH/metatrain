@@ -61,7 +61,7 @@ These files provide utilities that work with TensorMap. Most are not needed when
 8. `data/writers/ase.py` - Writes TensorMap
 9. `data/writers/diskdataset.py` - TensorMap disk storage
 
-**Action:** Keep for backward compatibility. Dict-based users use SimpleAseDBDataset instead.
+**Action:** Keep for backward compatibility. Dict-based users use AseDBDataset instead.
 
 #### Training Files (7 files)
 

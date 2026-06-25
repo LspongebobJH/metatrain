@@ -25,7 +25,7 @@ system = {
 **Option B**: Dataclass (CHOSEN)
 ```python
 @dataclass
-class SimpleSystem:
+class System:
     positions: torch.Tensor
     types: torch.Tensor
     ...
@@ -57,14 +57,14 @@ def systems_to_batch(
 Target signature:
 ```python
 def prepare_batch(
-    systems: List[Union[SimpleSystem, Dict]],
+    systems: List[Union[System, Dict]],
     cutoff: float,
     ...
 ) -> Dict[str, torch.Tensor]
 ```
 
 **Changes**:
-1. Accept SimpleSystem or dict instead of metatomic.System
+1. Accept System or dict instead of metatomic.System
 2. Return single dict with named keys instead of 11-tuple
 3. Remove metatensor.Labels dependency
 4. Preserve all tensor computations (neighbor lists, cutoff masks, etc.)

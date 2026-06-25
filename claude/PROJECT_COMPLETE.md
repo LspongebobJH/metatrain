@@ -187,7 +187,7 @@ metatomic.System → systems_to_batch() → 11-tuple → TensorMap
 
 **After**:
 ```
-SimpleSystem/dict → prepare_batch_full() → dict → (TensorMap for compat)
+System/dict → prepare_batch_full() → dict → (TensorMap for compat)
     [Pure PyTorch, simple tensors, easy debugging]
 ```
 
