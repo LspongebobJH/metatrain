@@ -388,6 +388,24 @@ class Trainer(TrainerInterface[TrainerHypers]):
                 num_workers=num_workers,
             )
 
+        # Calculate effective steps per epoch considering data_ratio
+        # This affects both the scheduler and the actual training loop
+        data_ratio = self.hypers.get("data_ratio", 1.0)
+        if data_ratio < 1.0 and use_ase_db_train_collate:
+            effective_steps_per_epoch = int(len(train_dataloader) * data_ratio)
+            logging.info(
+                f"Using data_ratio={data_ratio}: will train on first {effective_steps_per_epoch} "
+                f"out of {len(train_dataloader)} batches per epoch (ASE DB dataset)"
+            )
+        elif data_ratio < 1.0 and not use_ase_db_train_collate:
+            logging.warning(
+                f"data_ratio={data_ratio} < 1.0 specified but dataset is not an ASE DB dataset. "
+                "Ignoring data_ratio and using all training data."
+            )
+            effective_steps_per_epoch = len(train_dataloader)
+        else:
+            effective_steps_per_epoch = len(train_dataloader)
+
         if is_distributed:
             model = DistributedDataParallel(model, device_ids=[device])
 
@@ -461,14 +479,14 @@ class Trainer(TrainerInterface[TrainerHypers]):
         if restart_lr:
             # Schedule from restart epoch to end
             restart_epoch = self.epoch + 1  # Next epoch after checkpoint
-            lr_scheduler = get_scheduler(optimizer, self.hypers, len(train_dataloader), restart_epoch)
+            lr_scheduler = get_scheduler(optimizer, self.hypers, effective_steps_per_epoch, restart_epoch)
             logging.info(
                 f"Scheduler configured for remaining {self.hypers['num_epochs'] - restart_epoch} epochs "
                 f"(from epoch {restart_epoch} to {self.hypers['num_epochs']})"
             )
         else:
             # Use full schedule or load saved state
-            lr_scheduler = get_scheduler(optimizer, self.hypers, len(train_dataloader))
+            lr_scheduler = get_scheduler(optimizer, self.hypers, effective_steps_per_epoch)
 
         # Load scheduler state dict only if not using restart_lr
         if self.scheduler_state_dict is not None and not restart_lr:
@@ -653,21 +671,6 @@ class Trainer(TrainerInterface[TrainerHypers]):
         checkpoint_interval = self.hypers.get("checkpoint_interval", None)
         use_validation = self.hypers.get("use_validation", True)
 
-        # Calculate max batches per epoch if data_ratio < 1.0 and using ASE DB dataset
-        data_ratio = self.hypers.get("data_ratio", 1.0)
-        max_batches_per_epoch = len(train_dataloader)
-        if data_ratio < 1.0 and use_ase_db_train_collate:
-            max_batches_per_epoch = int(max_batches_per_epoch * data_ratio)
-            logging.info(
-                f"Using data_ratio={data_ratio}: training on first {max_batches_per_epoch} "
-                f"out of {len(train_dataloader)} batches per epoch (ASE DB dataset)"
-            )
-        elif data_ratio < 1.0 and not use_ase_db_train_collate:
-            raise ValueError(
-                f"data_ratio={data_ratio} < 1.0 is only supported for ASE DB datasets. "
-                "Please set data_ratio=1.0 or use an ASE DB dataset."
-            )
-        train_dataloader = iter(train_dataloader)  # convert to iterator for next()
         for epoch in range(start_epoch, self.hypers["num_epochs"]):
             for sampler in epoch_samplers:
                 sampler.set_epoch(epoch)
@@ -679,17 +682,18 @@ class Trainer(TrainerInterface[TrainerHypers]):
 
             train_loss = 0.0
             time_st = time.time() # jiahang: debug! temp time test, will remove later
-            
-            for batch_idx in range(max_batches_per_epoch):
+
+            for batch_idx, batch in enumerate(train_dataloader):
                 # break # jiahang: debug!
-                # Skip batches beyond data_ratio limit for ASE DB datasets
-                batch = next(train_dataloader)
+                # Skip batches beyond effective_steps_per_epoch limit
+                if batch_idx >= effective_steps_per_epoch:
+                    break
 
                 # Skip None batches (those outside batch_atom_bounds)
 
                 if batch_idx % 100 == 0 and is_main_process(): # jiahang: debug! log every 10 batches, will remove later
                     logging.info(
-                        f"Epoch {epoch}: batch {batch_idx}/{max_batches_per_epoch}"
+                        f"Epoch {epoch}: batch {batch_idx}/{effective_steps_per_epoch}"
                         f" ({time.time() - time_st:.2f}s)"
                     )
                     time_st = time.time()
