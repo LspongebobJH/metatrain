@@ -295,6 +295,10 @@ class TrainerHypers(TypedDict):
     """Minimum total number of atoms required to keep a batch when
     ``max_atoms_per_batch`` is set. Batches whose total atom count falls below this
     threshold are discarded during packing. Defaults to ``0`` (no minimum)."""
+    data_ratio: float = 1.0
+    """Fraction of the training dataset to use per epoch. If set to 0.5, only the first
+    50% of the training data is used in each epoch. Only applied to ASE DB datasets.
+    Must be between 0.0 and 1.0. Default: ``1.0`` (use all data)."""
 
     finetune: NoFinetuneHypers | FinetuneHypers = {
         "read_from": None,

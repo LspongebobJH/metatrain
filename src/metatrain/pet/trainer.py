@@ -118,6 +118,14 @@ class Trainer(TrainerInterface[TrainerHypers]):
     ) -> None:
         assert dtype in PET.__supported_dtypes__
 
+        # Validate data_ratio
+        data_ratio = self.hypers.get("data_ratio", 1.0)
+        if not (0.0 < data_ratio <= 1.0):
+            raise ValueError(
+                f"data_ratio must be between 0.0 (exclusive) and 1.0 (inclusive), "
+                f"got {data_ratio}"
+            )
+
         is_distributed = self.hypers["distributed"]
         is_finetune = self.hypers["finetune"]["read_from"] is not None
 
@@ -645,6 +653,21 @@ class Trainer(TrainerInterface[TrainerHypers]):
         checkpoint_interval = self.hypers.get("checkpoint_interval", None)
         use_validation = self.hypers.get("use_validation", True)
 
+        # Calculate max batches per epoch if data_ratio < 1.0 and using ASE DB dataset
+        data_ratio = self.hypers.get("data_ratio", 1.0)
+        max_batches_per_epoch = len(train_dataloader)
+        if data_ratio < 1.0 and use_ase_db_train_collate:
+            max_batches_per_epoch = int(max_batches_per_epoch * data_ratio)
+            logging.info(
+                f"Using data_ratio={data_ratio}: training on first {max_batches_per_epoch} "
+                f"out of {len(train_dataloader)} batches per epoch (ASE DB dataset)"
+            )
+        elif data_ratio < 1.0 and not use_ase_db_train_collate:
+            raise ValueError(
+                f"data_ratio={data_ratio} < 1.0 is only supported for ASE DB datasets. "
+                "Please set data_ratio=1.0 or use an ASE DB dataset."
+            )
+        train_dataloader = iter(train_dataloader)  # convert to iterator for next()
         for epoch in range(start_epoch, self.hypers["num_epochs"]):
             for sampler in epoch_samplers:
                 sampler.set_epoch(epoch)
@@ -656,13 +679,17 @@ class Trainer(TrainerInterface[TrainerHypers]):
 
             train_loss = 0.0
             time_st = time.time() # jiahang: debug! temp time test, will remove later
-            for batch_idx, batch in enumerate(train_dataloader):
+            
+            for batch_idx in range(max_batches_per_epoch):
                 # break # jiahang: debug!
+                # Skip batches beyond data_ratio limit for ASE DB datasets
+                batch = next(train_dataloader)
+
                 # Skip None batches (those outside batch_atom_bounds)
 
                 if batch_idx % 100 == 0 and is_main_process(): # jiahang: debug! log every 10 batches, will remove later
                     logging.info(
-                        f"Epoch {epoch}: batch {batch_idx}/{len(train_dataloader)}"
+                        f"Epoch {epoch}: batch {batch_idx}/{max_batches_per_epoch}"
                         f" ({time.time() - time_st:.2f}s)"
                     )
                     time_st = time.time()
