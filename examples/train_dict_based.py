@@ -106,7 +106,7 @@ def inference_example():
     # Create simple systems
     from metatrain.utils.data.simple_ase_dataloader import atoms_to_simple_system
     from ase.build import bulk
-    from metatrain.pet.modules.simple_structures import prepare_batch_full
+    from metatrain.pet.modules.batch import prepare_batch_full
 
     # Create a simple system
     atoms = bulk("Cu", "fcc", a=3.6)

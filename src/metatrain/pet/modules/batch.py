@@ -6,8 +6,7 @@ This simplification removes the metatensor dependency while preserving all
 necessary functionality for the PET model.
 """
 
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional
 
 import torch
 
@@ -19,127 +18,16 @@ from .nef import (
     get_corresponding_edges,
     get_nef_indices,
 )
-from .utilities import cutoff_func_bump, cutoff_func_cosine
-
-
-@dataclass
-class SimpleSystem:
-    """
-    A simplified representation of an atomic system using pure PyTorch tensors.
-
-    This replaces metatomic.System with a simpler structure that's easier to
-    debug and doesn't require metatensor dependencies.
-
-    Attributes:
-        positions: Atomic positions, shape [n_atoms, 3], in Angstroms
-        types: Atomic types (atomic numbers), shape [n_atoms], dtype long
-        cell: Unit cell vectors, shape [3, 3], in Angstroms
-        pbc: Periodic boundary conditions, shape [3], dtype bool
-        neighbor_pairs: Neighbor list as pairs, shape [n_pairs, 2], indices (center, neighbor)
-        neighbor_shifts: Cell shift vectors for neighbors, shape [n_pairs, 3]
-        neighbor_distances: Distances to neighbors, shape [n_pairs], optional
-        energy: Total energy (if available), scalar or shape [1]
-        forces: Atomic forces (if available), shape [n_atoms, 3]
-        stress: Stress tensor (if available), shape [3, 3] or [6] (Voigt)
-        metadata: Optional dict for additional properties
-    """
-
-    positions: torch.Tensor
-    types: torch.Tensor
-    cell: torch.Tensor
-    pbc: torch.Tensor
-    neighbor_pairs: Optional[torch.Tensor] = None
-    neighbor_shifts: Optional[torch.Tensor] = None
-    neighbor_distances: Optional[torch.Tensor] = None
-    energy: Optional[torch.Tensor] = None
-    forces: Optional[torch.Tensor] = None
-    stress: Optional[torch.Tensor] = None
-    metadata: Optional[Dict] = None
-
-    def __post_init__(self):
-        """Validate tensor shapes and types."""
-        n_atoms = self.positions.shape[0]
-
-        # Validate positions
-        assert self.positions.shape == (n_atoms, 3), \
-            f"positions must have shape [n_atoms, 3], got {self.positions.shape}"
-
-        # Validate types
-        assert self.types.shape == (n_atoms,), \
-            f"types must have shape [n_atoms], got {self.types.shape}"
-        assert self.types.dtype in [torch.int32, torch.int64, torch.long], \
-            f"types must be integer dtype, got {self.types.dtype}"
-
-        # Validate cell
-        assert self.cell.shape == (3, 3), \
-            f"cell must have shape [3, 3], got {self.cell.shape}"
-
-        # Validate pbc
-        assert self.pbc.shape == (3,), \
-            f"pbc must have shape [3], got {self.pbc.shape}"
-
-        # Validate neighbor lists if provided
-        if self.neighbor_pairs is not None:
-            n_pairs = self.neighbor_pairs.shape[0]
-            assert self.neighbor_pairs.shape == (n_pairs, 2), \
-                f"neighbor_pairs must have shape [n_pairs, 2], got {self.neighbor_pairs.shape}"
-
-            if self.neighbor_shifts is not None:
-                assert self.neighbor_shifts.shape == (n_pairs, 3), \
-                    f"neighbor_shifts must match neighbor_pairs"
-
-            if self.neighbor_distances is not None:
-                assert self.neighbor_distances.shape == (n_pairs,), \
-                    f"neighbor_distances must match neighbor_pairs"
-
-    def to(self, device: torch.device) -> "SimpleSystem":
-        """Move all tensors to the specified device."""
-        return SimpleSystem(
-            positions=self.positions.to(device),
-            types=self.types.to(device),
-            cell=self.cell.to(device),
-            pbc=self.pbc.to(device),
-            neighbor_pairs=self.neighbor_pairs.to(device) if self.neighbor_pairs is not None else None,
-            neighbor_shifts=self.neighbor_shifts.to(device) if self.neighbor_shifts is not None else None,
-            neighbor_distances=self.neighbor_distances.to(device) if self.neighbor_distances is not None else None,
-            energy=self.energy.to(device) if self.energy is not None else None,
-            forces=self.forces.to(device) if self.forces is not None else None,
-            stress=self.stress.to(device) if self.stress is not None else None,
-            metadata=self.metadata,
-        )
-
-    def __len__(self) -> int:
-        """Return number of atoms in the system."""
-        return self.positions.shape[0]
-
-
-
-def dict_to_simple_system(d: Dict[str, torch.Tensor]) -> SimpleSystem:
-    """Convert a dictionary to a SimpleSystem object."""
-    return SimpleSystem(
-        positions=d["positions"],
-        types=d["types"],
-        cell=d["cell"],
-        pbc=d.get("pbc", torch.tensor([True, True, True])),
-        neighbor_pairs=d.get("neighbor_pairs"),
-        neighbor_shifts=d.get("neighbor_shifts"),
-        neighbor_distances=d.get("neighbor_distances"),
-        energy=d.get("energy"),
-        forces=d.get("forces"),
-        stress=d.get("stress"),
-        metadata=d.get("metadata"),
-    )
-
+from .model_utils import cutoff_func_bump, cutoff_func_cosine
 
 def prepare_batch_full(
-    systems: Union[List[SimpleSystem], List[Dict[str, torch.Tensor]]],
+    systems: List[Dict[str, torch.Tensor]],
     cutoff: float,
     cutoff_width: float,
-    cutoff_function: str = "ShiftedCosine",
+    cutoff_function: str = "Bump",
     num_neighbors_adaptive: Optional[float] = None,
-    adaptive_cutoff_width: Optional[float] = None,
     adaptive_cutoff_method: str = "solver",
-    all_species: Optional[List[int]] = None,
+    num_species: int = 102
 ) -> Dict[str, torch.Tensor]:
     """
     Complete implementation matching systems_to_batch() from structures.py.
@@ -159,7 +47,7 @@ def prepare_batch_full(
     neighbors than max_neighbors have their extra slots padded (masked by nef_mask).
 
     Args:
-        systems: List of SimpleSystem objects or dicts with keys:
+        systems: List of dicts with keys:
             - positions: [n_atoms, 3]
             - types: [n_atoms] atomic numbers
             - cell: [3, 3]
@@ -170,11 +58,7 @@ def prepare_batch_full(
         cutoff_function: "cosine" or "bump" (case insensitive)
         num_neighbors_adaptive: If not None, use adaptive cutoff to target this
             average number of neighbors per atom
-        adaptive_cutoff_width: Width parameter for adaptive cutoff Gaussian weighting
-            (only used with method="grid"; if None, auto-computed from slope)
         adaptive_cutoff_method: "solver" (Newton-bisection) or "grid" (probe grid)
-        all_species: List of all atomic numbers in dataset (for species indexing).
-            If None, auto-detected from the batch (may cause issues with unseen species).
 
     Returns:
         Dict[str, torch.Tensor] with keys:
@@ -225,10 +109,7 @@ def prepare_batch_full(
     if len(systems) == 0:
         raise ValueError("Cannot prepare batch from empty list")
 
-    if isinstance(systems[0], dict):
-        systems = [dict_to_simple_system(d) for d in systems]
-
-    device = systems[0].positions.device
+    device = systems[0]['positions'].device
 
     # ========== Step 1: Concatenate all systems ==========
     positions_list = []
@@ -241,16 +122,16 @@ def prepare_batch_full(
 
     node_counter = 0
     for system in systems:
-        n_atoms = len(system.positions)
-        positions_list.append(system.positions)
-        species_list.append(system.types)
-        cells_list.append(system.cell)
+        n_atoms = len(system['positions'])
+        positions_list.append(system['positions'])
+        species_list.append(system['types'])
+        cells_list.append(system['cell'])
 
         # Build neighbor list values
-        if system.neighbor_pairs is not None and len(system.neighbor_pairs) > 0:
+        if system['neighbor_pairs'] is not None and len(system['neighbor_pairs']) > 0:
             nl_values = torch.cat([
-                system.neighbor_pairs,  # [n_edges, 2]
-                system.neighbor_shifts,  # [n_edges, 3]
+                system['neighbor_pairs'],  # [n_edges, 2]
+                system['neighbor_shifts'],  # [n_edges, 3]
             ], dim=1)  # [n_edges, 5]
             nl_values_list.append(nl_values)
             n_edges = nl_values.shape[0]
@@ -297,16 +178,14 @@ def prepare_batch_full(
     pos_centers = positions[centers]
     pos_neighbors = positions[neighbors]
     edge_cells = cells[system_indices[centers]]
+    # jiahang (TODO): case of len(cell_shifts) == 1 missing, check old codes
     shifts_cartesian = torch.einsum("ij,ijk->ik", cell_shifts.float(), edge_cells)
     edge_vectors = pos_neighbors - pos_centers + shifts_cartesian
     edge_distances = torch.linalg.norm(edge_vectors, dim=1)
 
     # ========== Step 4: Map species to element indices ==========
-    if all_species is None:
-        # Auto-detect from batch
-        all_species = sorted(species.unique().tolist())
 
-    species_to_index = {s: i for i, s in enumerate(all_species)}
+    species_to_index = {s: i for i, s in enumerate(range(num_species))}
     element_indices_nodes = torch.tensor(
         [species_to_index[s.item()] for s in species],
         device=device,
@@ -331,7 +210,7 @@ def prepare_batch_full(
                 num_neighbors_adaptive=num_neighbors_adaptive,
                 num_nodes=len(positions),
                 cutoff=cutoff,
-                cutoff_width=adaptive_cutoff_width,
+                cutoff_width=cutoff_width,
             )
         else:
             raise ValueError(f"Unknown adaptive cutoff method: {adaptive_cutoff_method}")

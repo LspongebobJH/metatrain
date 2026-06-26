@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .utilities import DummyModule
+from .model_utils import DummyModule
 
 
 AVAILABLE_NORMALIZATIONS = ["LayerNorm", "RMSNorm"]

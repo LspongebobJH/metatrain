@@ -25,10 +25,14 @@ from typing import Dict
 import torch
 from torch.utils.data import DataLoader, DistributedSampler
 from omegaconf import OmegaConf
+import numpy as np
+import random
 
 from metatrain.pet import PET
 from metatrain.pet.trainer import Trainer
 from metatrain.pet.ase_dataloader import AseDBDatasetCustomized, simple_collate_fn
+from metatrain.pet.hypers import trainer_hypers, model_hypers, data_hypers, envs
+from metatrain.pet.utils import merge_dict
 
 # Setup logging
 logging.basicConfig(
@@ -42,100 +46,105 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def load_config(config_path: str) -> dict:
+def load_config(
+        config_path: str,
+        model_hypers: Dict,
+        trainer_hypers: Dict,
+        data_hypers: Dict
+    ) -> dict:
     """Load YAML configuration file."""
     with open(config_path, 'r') as f:
         config = yaml.safe_load(f)
-    return config
+    model_hypers = merge_dict(config['model_hypers'], model_hypers)
+    trainer_hypers = merge_dict(config['trainer_hypers'], trainer_hypers)
+    data_hypers = merge_dict(config['data_hypers'], data_hypers)
 
-def init_nccl_group() -> tuple[torch.device, int, int]:
-    """
-    Initialize the default NCCL process group for a Slurm-launched run.
+    # hack
+    trainer_hypers['learning_rate'] = float(trainer_hypers['learning_rate'])
 
-    The device mapping follows the current metatrain convention: use the local rank
-    modulo the number of visible CUDA devices so the setup works both when ranks see
-    all GPUs on the node and when each rank only sees a single GPU.
+    return model_hypers, trainer_hypers, data_hypers
 
-    :param port: The port to use for communication in the distributed environment.
-    :return: The local CUDA device, world size, and global rank.
-    """
-    local_rank = int(os.environ["LOCAL_RANK"])
-    device_number = local_rank % torch.cuda.device_count()
-    device = torch.device("cuda", device_number)
-    torch.cuda.set_device(device)
-    torch.distributed.init_process_group(backend="nccl", device_id=device)
-    world_size = torch.distributed.get_world_size()
-    rank = torch.distributed.get_rank()
+def setup_distributed_training(trainer_hypers: dict, envs: dict) -> None:
+    """Setup distributed training environment if specified in trainer_hypers."""
 
-    logging.info(
-        f"Distributed environment set up with "
-        f"MASTER_ADDR={os.environ['MASTER_ADDR']}, "
-        f"MASTER_PORT={os.environ['MASTER_PORT']}, "
-        f"WORLD_SIZE={os.environ['WORLD_SIZE']}, "
-        f"RANK={os.environ['RANK']}, LOCAL_RANK={os.environ['LOCAL_RANK']}"
-    )
+    def init_nccl_group() -> tuple[torch.device, int, int]:
+        """
+        Initialize the default NCCL process group for a Slurm-launched run.
 
-    return world_size, rank
+        The device mapping follows the current metatrain convention: use the local rank
+        modulo the number of visible CUDA devices so the setup works both when ranks see
+        all GPUs on the node and when each rank only sees a single GPU.
+
+        :param port: The port to use for communication in the distributed environment.
+        :return: The local CUDA device, world size, and global rank.
+        """
+        local_rank = int(os.environ["LOCAL_RANK"])
+        device_number = local_rank % torch.cuda.device_count()
+        device = torch.device("cuda", device_number)
+        torch.cuda.set_device(device)
+        torch.distributed.init_process_group(backend="nccl", device_id=device)
+        world_size = torch.distributed.get_world_size()
+        rank = torch.distributed.get_rank()
+
+        logging.info(
+            f"Distributed environment set up with "
+            f"MASTER_ADDR={os.environ['MASTER_ADDR']}, "
+            f"MASTER_PORT={os.environ['MASTER_PORT']}, "
+            f"WORLD_SIZE={os.environ['WORLD_SIZE']}, "
+            f"RANK={os.environ['RANK']}, LOCAL_RANK={os.environ['LOCAL_RANK']}"
+        )
+
+        return world_size, rank
+    
+    if trainer_hypers['distributed']:
+        world_size, rank = init_nccl_group()
+        envs['world_size'] = world_size
+        envs['rank'] = rank
+        logger.info(f"Distributed training initialized: world_size={world_size}, rank={rank}")
+    return envs
+
+def setup_random_seed() -> None:
+    seed=42
+    logging.info(f"Random seed of this run is seed")
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
 
 def create_model(config: dict) -> PET:
     """Create PET model from config."""
-    model_config = config['architecture']['model']
-    atomic_types = config['architecture']['atomic_types']
+    logger.info(f"Creating PET model")
 
-    # Build model hypers
-    model_hypers = {
-        'cutoff_radius': model_config['cutoff'],
-        'num_gnn_layers': model_config['num_gnn_layers'],
-        'num_attention_layers': model_config['num_attention_layers'],
-        'd_pet': model_config['d_pet'],
-        'd_node': model_config['d_node'],
-        'd_head': model_config['d_head'],
-        'd_feedforward': model_config['d_feedforward'],
-        'num_heads': model_config['num_heads'],
-        'normalization': model_config['normalization'],
-        'activation': model_config['activation'],
-        'attention_temperature': model_config['attention_temperature'],
-        'transformer_type': model_config['transformer_type'],
-        'featurizer_type': model_config['featurizer_type'],
-        'num_neighbors_adaptive': model_config['num_neighbors_adaptive'],
-        'adaptive_cutoff_method': model_config['adaptive_cutoff_method'],
-        'cutoff_function': model_config['cutoff_function'],
-        'cutoff_width': model_config['cutoff_width'],
-    }    
-
-    logger.info(f"Creating PET model with {len(atomic_types)} atomic types")
-
-    model = PET(model_hypers)
+    model = PET(config)
     return model
 
 
-def create_dataloader(config: dict) -> tuple:
+def create_dataloader(envs: dict, data_hypers: dict, trainer_hypers: dict) -> tuple:
     """Create dataloader from config using get_dataset."""
     # Convert to OmegaConf for compatibility
-    dataset_config = config['training_set']
-    training_config = config['architecture']['training']
-    batch_size = training_config['batch_size']
-    num_workers = training_config['num_workers']
-    is_distributed = training_config['is_distributed']
+    
+    batch_size = trainer_hypers['batch_size']
+    num_workers = trainer_hypers['num_workers']
+    distributed = trainer_hypers['distributed']
 
-    logger.info(f"Loading dataset from {dataset_config['systems']['read_from']}")
+    logger.info(f"Loading dataset from {data_hypers['read_from']}")
 
     # Use get_dataset to load the data
     dataset = AseDBDatasetCustomized(
-        config={"src": dataset_config['systems']['read_from']},
+        config={"src": data_hypers['read_from']},
     )
 
     logger.info(f"Dataset loaded: {len(dataset)} samples")
 
-    
-
     sampler = None
-    if is_distributed:
-        world_size, rank = init_nccl_group()
+    if distributed:
         sampler = DistributedSampler(
                 dataset,
-                num_replicas=world_size,
-                rank=rank,
+                num_replicas=envs['world_size'],
+                rank=envs['rank'],
                 shuffle=True,
                 drop_last=True,
             )
@@ -157,63 +166,66 @@ def create_dataloader(config: dict) -> tuple:
 
 def create_trainer(model: PET, train_loader: DataLoader, config: dict) -> Trainer:
     """Create Trainer from config."""
-    training_config = config['architecture']['training']
-
-    # Build hyperparameters dict
-    hypers = {
-        'num_epochs': training_config['num_epochs'],
-        'learning_rate': training_config['learning_rate'],
-        'warmup_fraction': training_config.get('warmup_fraction', 0.1),
-        'checkpoint_interval': 1,
-        'checkpoint_dir': 'checkpoints',
-        'log_interval': 10,
-    }
-
-    # Add loss weights if specified
-    if 'loss' in training_config:
-        loss_weights = {}
-        for target_name, loss_spec in training_config['loss'].items():
-            if isinstance(loss_spec, dict) and 'weight' in loss_spec:
-                loss_weights[target_name] = loss_spec['weight']
-        hypers['loss_weights'] = loss_weights
+    train_config = config
 
     # Determine device
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     logger.info(f"Using device: {device}")
 
     # Create trainer
-    logger.info(f"Creating trainer: epochs={hypers['num_epochs']}, lr={hypers['learning_rate']}")
+    logger.info(f"Creating trainer: epochs={train_config['num_epochs']}, lr={train_config['learning_rate']}")
 
     trainer = Trainer(
         model=model,
         train_loader=train_loader,
         device=device,
-        hypers=hypers,
+        hypers=train_config,
     )
 
     return trainer
 
 
-def main():
+def main(
+    model_hypers,
+    trainer_hypers,
+    data_hypers,
+    envs
+):
+    model_hypers = model_hypers.copy()
+    trainer_hypers = trainer_hypers.copy()
+    data_hypers = data_hypers.copy()
+    envs = envs.copy()
+
     parser = argparse.ArgumentParser(description='Train PET model using dict_trainer')
     parser.add_argument('--config', type=str, required=True, help='Path to YAML config file')
     args = parser.parse_args()
 
     # Load config
     logger.info(f"Loading config from {args.config}")
-    config = load_config(args.config)
+    model_hypers, trainer_hypers, data_hypers = load_config(
+        args.config,
+        model_hypers,
+        trainer_hypers,
+        data_hypers
+    )
+    
+    # Set random seed
+    setup_random_seed()
+
+    # Setup distributed training if specified
+    envs = setup_distributed_training(trainer_hypers, envs)
 
     # Create dataloader first to get target_info
     logger.info("Creating dataloader...")
-    train_loader = create_dataloader(config)
+    train_loader = create_dataloader(envs, data_hypers, trainer_hypers)
 
     # Create model
     logger.info("Creating model...")
-    model = create_model(config)
+    model = create_model(model_hypers)
 
     # Create trainer
     logger.info("Creating trainer...")
-    trainer = create_trainer(model, train_loader, config)
+    trainer = create_trainer(model, train_loader, trainer_hypers)
 
     # Train
     logger.info("Starting training...")
@@ -226,4 +238,9 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(main(
+        model_hypers,
+        trainer_hypers,
+        data_hypers,
+        envs
+    ))

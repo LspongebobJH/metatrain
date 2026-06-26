@@ -11,85 +11,97 @@ All functions work with Dict[str, Dict[str, torch.Tensor]] instead of Dict[str, 
 """
 
 import torch
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 from ase.units import GPa
+from pathlib import Path
+from glob import glob
 
+def _dir_has_aselmdb(path: Union[str, Path]) -> bool:
+    """Return ``True`` if ``path`` is a directory containing ``*.aselmdb`` files."""
+    path = Path(path)
+    return path.is_dir() and bool(glob(str(path / "*.aselmdb")))
 
-def evaluate_model_dict(
-    model,
-    systems,
-    targets: Dict[str, TargetInfo],
-    is_training: bool,
-) -> Dict[str, Dict[str, torch.Tensor]]:
+def _resolve_aselmdb_src(
+    read_from: object,
+) -> Optional[Union[str, List[str]]]:
+    """Resolve ``read_from`` to a fairchem ``src`` for an aselmdb dataset.
+
+    Three forms are supported:
+
+    * a single ``*.aselmdb`` file (returned verbatim);
+    * a directory holding ``*.aselmdb`` files (returned verbatim);
+    * a glob pattern (e.g. ``.../omat24/*/*``) expanding to one or more leaf
+      directories that each hold ``*.aselmdb`` files. The matching directories
+      are returned as a sorted list.
+
+    Passing the leaf *directories* (rather than the individual ``.aselmdb``
+    files) is deliberate: fairchem loads one ``metadata.npz`` per directory in
+    the same ``sorted`` order it uses to assign global sample indices, so the
+    per-structure ``natoms`` metadata stays aligned with the data. Globbing the
+    files directly would make fairchem reload a parent's ``metadata.npz`` once
+    per file and break that alignment.
+
+    :param read_from: The ``read_from`` value from the dataset config.
+    :return: The fairchem ``src`` (a path string or a list of directory paths),
+        or ``None`` if ``read_from`` is not an aselmdb source.
     """
-    Dict-based version of evaluate_model.
+    if not isinstance(read_from, str):
+        return None
 
-    Uses model.forward() instead of model.forward().
+    # Single aselmdb file.
+    if read_from.endswith(".aselmdb"):
+        return read_from
 
-    :param model: Model with forward() method
-    :param systems: List of systems or pre-batched dict
-    :param targets: Target info dict
-    :param is_training: Whether in training mode
-    :return: Dict mapping target names to prediction dicts
+    # Single directory of aselmdb files.
+    if _dir_has_aselmdb(read_from):
+        return read_from
+
+    # Glob pattern -> collect leaf directories that hold aselmdb files.
+    if any(ch in read_from for ch in "*?["):
+        dirs = sorted(m for m in glob(read_from) if _dir_has_aselmdb(m))
+        if dirs:
+            return dirs
+
+    return None
+
+output_shapes = {
+    "energy": 1,
+    "forces": 3,
+    "stress": 9,
+    "non_conservative_forces": 3,
+    "non_conservative_stress": 9
+}
+
+def merge_dict(
+    dict_src: Dict[str, Any],
+    dict_dst: Dict[str, Any],
+) -> Dict[str, Any]:
     """
-    # Convert TargetInfo dict to ModelOutput dict
-    from metatomic.torch import ModelOutput
-
-    outputs = {}
-    for name, target_info in targets.items():
-        # Create ModelOutput from TargetInfo
-        outputs[name] = ModelOutput(
-            quantity=name,
-            unit=target_info.unit,
-            per_atom=target_info.per_atom,
-        )
-
-    # Set model mode
-    if is_training:
-        model.train()
-    else:
-        model.eval()
-
-    # Call forward
-    with torch.set_grad_enabled(is_training):
-        predictions = model.forward(
-            systems=systems,
-            outputs=outputs,
-            selected_atoms=None,
-        )
-
-    return predictions
-
-
-def compute_loss_dict(
-    predictions: Dict[str, Dict[str, torch.Tensor]],
-    targets: Dict[str, torch.Tensor],
-    loss_weights: Optional[Dict[str, float]] = None,
-) -> torch.Tensor:
+    Merge dict_src into dict_dst, requiring that keys in dict_src must be
+    in dict_dst. If a key not in dict_dst is found, raise an error.
     """
-    Simple MSE loss for dict-based predictions.
+    merged = {}
+    for key in set(dict_src.keys()).union(dict_dst.keys()):
+        if key not in dict_dst:
+            raise KeyError(f"Key '{key}' not found in destination dict")
+        if key not in dict_src:
+            merged[key] = dict_dst[key]
+        else:
+            merged[key] = dict_src[key]
+    return merged
 
-    :param predictions: Dict of prediction dicts
-    :param targets: Dict of target tensors
-    :param loss_weights: Optional weights per target
-    :return: Scalar loss
-    """
-    if loss_weights is None:
-        loss_weights = {k: 1.0 for k in predictions.keys()}
-
-    total_loss = 0.0
-    for name in predictions.keys():
-        if name not in targets:
-            continue
-
-        pred_values = predictions[name]["values"]
-        target_values = targets[name]
-
-        # Simple MSE
-        loss = ((pred_values - target_values) ** 2).mean()
-        total_loss = total_loss + loss_weights.get(name, 1.0) * loss
-
-    return total_loss
+def dict_to(
+    dict_src: Dict[str, torch.Tensor],
+    device,
+    dtype = None
+) -> Dict[str, Any]:
+    dict_src = dict_src.copy()
+    for key, val in dict_src.items():
+        val = val.to(device)
+        if dtype is not None:
+            val = val.to(dtype = dtype)
+        dict_src[key] = val
+    return dict_src
 
 class RMSEAccumulatorDict:
     """
@@ -235,7 +247,7 @@ class MAEAccumulatorDict:
         return finalized
 
 
-class ScalerDict:
+class Scaler:
     """
     Simple scaler for dict-based data.
 
@@ -332,3 +344,11 @@ class ScalerDict:
             }
 
         return unscaled
+    
+def is_main_process() -> bool:
+    """Check if this is the main process in distributed training."""
+    if not torch.distributed.is_available():
+        return True
+    if not torch.distributed.is_initialized():
+        return True
+    return torch.distributed.get_rank() == 0

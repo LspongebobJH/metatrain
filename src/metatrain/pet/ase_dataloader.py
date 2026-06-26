@@ -10,43 +10,22 @@ from typing import Any, Dict, List, Optional, Union
 import torch
 from fairchem.core.datasets import AseDBDataset
 from ase import Atoms
-from ase.db import connect
-
-from .minimal_utils import DatasetInfo, TargetInfo
+from .utils import _resolve_aselmdb_src
 
 
-class System:
-    """Simple wrapper for atomic system data."""
-
-    def __init__(
-        self,
-        positions: torch.Tensor,
-        types: torch.Tensor,
-        cell: torch.Tensor,
-        pbc: torch.Tensor,
-    ):
-        self.positions = positions
-        self.types = types
-        self.cell = cell
-        self.pbc = pbc
-
-    def to(self, device):
-        return System(
-            self.positions.to(device),
-            self.types.to(device),
-            self.cell.to(device),
-            self.pbc.to(device),
-        )
-
-
-def atoms_to_simple_system(atoms: Atoms) -> System:
-    """Convert ASE Atoms to System."""
+def atoms_to_simple_system(atoms: Atoms) -> dict:
+    """Convert ASE Atoms to dict."""
     positions = torch.tensor(atoms.positions, dtype=torch.float64)
     types = torch.tensor(atoms.numbers, dtype=torch.int32)
     cell = torch.tensor(atoms.cell.array, dtype=torch.float64)
     pbc = torch.tensor(atoms.pbc, dtype=torch.bool)
 
-    return System(positions, types, cell, pbc)
+    return {
+        "positions": positions,
+        "types": types,
+        "cell": cell,
+        "pbc": pbc
+    }
 
 
 def extract_targets_from_atoms(
@@ -57,7 +36,6 @@ def extract_targets_from_atoms(
 
     Args:
         atoms: ASE Atoms object with attached calculator
-        target_config: Dictionary mapping target names to TargetInfo
 
     Returns:
         Dictionary of target tensors
@@ -119,6 +97,8 @@ class AseDBDatasetCustomized(AseDBDataset):
         *args,
         **kwargs,
     ):
+        kwargs = kwargs.copy()
+        kwargs['config']['src'] = _resolve_aselmdb_src(kwargs['config']['src'])
         super().__init__(*args, **kwargs)
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
@@ -157,13 +137,13 @@ def simple_collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
         Dictionary with batched tensors:
             - "systems": List[System] (not concatenated yet)
             - "targets": Dict[str, torch.Tensor] (concatenated appropriately)
-            - "metadata": Dict with batch information
     """
-    systems = [sample["system"] for sample in batch]
 
     # Collect all target names
+    systems = []
     target_names = set()
     for sample in batch:
+        systems.append(sample["system"])
         target_names.update(sample["targets"].keys())
 
     # Batch targets
@@ -188,13 +168,7 @@ def simple_collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
             # Stack stress: [batch_size, 3, 3]
             batched_targets["stress"] = torch.stack(target_list, dim=0)
 
-
-    metadata = {
-        "batch_size": len(batch),
-    }
-
     return {
         "systems": systems,
         "targets": batched_targets,
-        "metadata": metadata,
     }

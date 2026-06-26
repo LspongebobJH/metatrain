@@ -3,7 +3,7 @@ from typing import Optional, Tuple
 
 import torch
 
-from .utilities import cutoff_func_bump as cutoff_func
+from .model_utils import cutoff_func_bump as cutoff_func
 
 
 # minimum value for the probe cutoff. this avoids getting too close

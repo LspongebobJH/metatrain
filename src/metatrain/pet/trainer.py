@@ -20,17 +20,17 @@ import torch
 from torch.utils.data import DataLoader
 from torch.optim.lr_scheduler import LambdaLR
 
-from .minimal_utils import TargetInfo
-from .modules.simple_structures import prepare_batch_full
+from .modules.batch import prepare_batch_full
 from .utils import (
-    evaluate_model_dict,
-    compute_loss_dict,
     RMSEAccumulatorDict,
     MAEAccumulatorDict,
+    merge_dict,
+    dict_to
 )
 from .model import PET
+from .hypers import trainer_hypers
 
-ROOT_LOGGER = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 
 def get_cosine_schedule_with_warmup(
@@ -78,7 +78,7 @@ class Trainer:
         optimizer: Optional[torch.optim.Optimizer] = None,
         scheduler: Optional[LambdaLR] = None,
         device: str = "cuda",
-        hypers: Optional[Dict[str, Any]] = None,
+        hypers: Optional[Dict[str, Any]] = {},
     ):
         """
         Initialize the trainer.
@@ -96,14 +96,21 @@ class Trainer:
         self.device = device
 
         # Set default hyperparameters
-        self.hypers = hypers or {}
-        self.num_epochs = self.hypers.get("num_epochs", 100)
-        self.learning_rate = self.hypers.get("learning_rate", 1e-3)
-        self.warmup_fraction = self.hypers.get("warmup_fraction", 0.1)
-        self.loss_weights = self.hypers.get("loss_weights", {})
-        self.log_interval = self.hypers.get("log_interval", 10)
-        self.checkpoint_interval = self.hypers.get("checkpoint_interval", 10)
-        self.checkpoint_dir = Path(self.hypers.get("checkpoint_dir", "checkpoints"))
+        self.hypers = trainer_hypers.copy()
+        self.hypers = merge_dict(hypers, self.hypers)
+        self.num_epochs = self.hypers["num_epochs"]
+        self.learning_rate = self.hypers["learning_rate"]
+        self.warmup_fraction = self.hypers["warmup_fraction"]
+        self.loss_hypers = self.hypers["loss"]
+        self.log_interval = self.hypers["log_interval"]
+        self.checkpoint_interval = self.hypers["checkpoint_interval"]
+        self.checkpoint_dir = Path(self.hypers["checkpoint_dir"])
+
+        for name, loss_spec in self.loss_hypers.items():
+            self.loss_fn_dict = {
+                name: torch.nn.HuberLoss(delta=loss_spec["delta"]),
+                f"{name}_w": loss_spec["weight"]
+            }
 
         # Create optimizer if not provided
         if optimizer is None:
@@ -133,9 +140,37 @@ class Trainer:
         # Create checkpoint directory
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-        ROOT_LOGGER.info(f"Trainer initialized on {device}")
-        ROOT_LOGGER.info(f"Training for {self.num_epochs} epochs")
-        ROOT_LOGGER.info(f"Learning rate: {self.learning_rate}")
+        logger.info(f"Trainer initialized on {device}")
+        logger.info(f"Training for {self.num_epochs} epochs")
+        logger.info(f"Learning rate: {self.learning_rate}")
+
+    def compute_loss_dict(
+        self,
+        predictions: Dict[str, Dict[str, torch.Tensor]],
+        targets: Dict[str, torch.Tensor],
+    ) -> torch.Tensor:
+        """
+        Simple MSE loss for dict-based predictions.
+
+        :param predictions: Dict of prediction dicts
+        :param targets: Dict of target tensors
+        :param loss_weights: Optional weights per target
+        :return: Scalar loss
+        """
+        total_loss = 0.0
+        for name in predictions.keys():
+            if name not in targets:
+                continue
+
+            pred_values = predictions[name]["values"]
+            target_values = targets[name]
+
+            loss = self.loss_fn_dict[name](pred_values, target_values)
+            weighted_loss = self.loss_fn_dict[f"{name}_w"] * loss
+            total_loss += weighted_loss
+
+        return total_loss
+
 
     def train_epoch(self) -> Dict[str, float]:
         """
@@ -157,17 +192,17 @@ class Trainer:
 
         for batch_idx, batch in enumerate(pbar):
             # Move batch to device
-            systems = [sys.to(self.device) for sys in batch["systems"]]
-            targets = {
-                key: {k: v.to(self.device) for k, v in val.items()}
-                for key, val in batch["targets"].items()
-            }
+            systems = [dict_to(sys, self.device) for sys in batch["systems"]]
+            targets = dict_to(batch["targets"], self.device)
 
             # Prepare batch for model
             batch_dict = prepare_batch_full(
                 systems,
-                model=self.model,
-                cutoff_radius=self.model.hypers["cutoff_radius"],
+                cutoff=self.model.hypers["cutoff"],
+                cutoff_width=self.model.hypers["cutoff_width"],
+                cutoff_function=self.model.hypers["cutoff_function"],
+                num_neighbors_adaptive=self.model.hypers["num_neighbors_adaptive"],
+                adaptive_cutoff_method=self.model.hypers["adaptive_cutoff_method"],
             )
 
             # Forward pass
@@ -177,10 +212,9 @@ class Trainer:
             )
 
             # Compute loss
-            loss, loss_dict = compute_loss_dict(
+            loss, loss_dict = self.compute_loss_dict(
                 predictions,
                 targets,
-                self.loss_weights,
             )
 
             # Backward pass
@@ -235,7 +269,7 @@ class Trainer:
             "train_loss": [],
         }
 
-        ROOT_LOGGER.info("Starting training...")
+        logger.info("Starting training...")
 
         for epoch in range(self.num_epochs):
             self.epoch = epoch
@@ -246,14 +280,14 @@ class Trainer:
             epoch_time = time.time() - epoch_start
 
             # Log metrics
-            ROOT_LOGGER.info(f"\nEpoch {epoch}/{self.num_epochs}")
-            ROOT_LOGGER.info(f"Time: {epoch_time:.2f}s")
-            ROOT_LOGGER.info(f"Train loss: {train_metrics['loss']:.6f}")
+            logger.info(f"\nEpoch {epoch}/{self.num_epochs}")
+            logger.info(f"Time: {epoch_time:.2f}s")
+            logger.info(f"Train loss: {train_metrics['loss']:.6f}")
 
             # Log detailed metrics
             for key, value in train_metrics.items():
                 if key != "loss":
-                    ROOT_LOGGER.info(f"  Train {key}: {value:.6f}")
+                    logger.info(f"  Train {key}: {value:.6f}")
 
             # Save history
             history["train_loss"].append(train_metrics["loss"])
@@ -262,10 +296,10 @@ class Trainer:
             if (epoch + 1) % self.checkpoint_interval == 0:
                 self.save_checkpoint(train_metrics["loss"])
 
-        ROOT_LOGGER.info("Training complete!")
+        logger.info("Training complete!")
         return history
 
-    def save_checkpoint(self, train_loss: float, is_best: bool = False):
+    def save_checkpoint(self):
         """
         Save model checkpoint.
 
@@ -282,15 +316,9 @@ class Trainer:
         }
 
         # Save regular checkpoint
-        checkpoint_path = self.checkpoint_dir / f"checkpoint_epoch_{self.epoch}.pt"
+        checkpoint_path = self.checkpoint_dir / f"model_{self.epoch}_{self.step}.ckpt"
         torch.save(checkpoint, checkpoint_path)
-        ROOT_LOGGER.info(f"Saved checkpoint to {checkpoint_path}")
-
-        # Save best checkpoint
-        if is_best:
-            best_path = self.checkpoint_dir / "best_model.pt"
-            torch.save(checkpoint, best_path)
-            ROOT_LOGGER.info(f"Saved best model to {best_path}")
+        logger.info(f"Saved checkpoint to {checkpoint_path}")
 
     def load_checkpoint(self, checkpoint_path: Union[str, Path]):
         """
@@ -306,7 +334,6 @@ class Trainer:
         self.scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
         self.epoch = checkpoint["epoch"]
         self.step = checkpoint["step"]
-        self.best_val_loss = checkpoint["best_val_loss"]
 
-        ROOT_LOGGER.info(f"Loaded checkpoint from {checkpoint_path}")
-        ROOT_LOGGER.info(f"Resuming from epoch {self.epoch}, step {self.step}")
+        logger.info(f"Loaded checkpoint from {checkpoint_path}")
+        logger.info(f"Resuming from epoch {self.epoch}, step {self.step}")
