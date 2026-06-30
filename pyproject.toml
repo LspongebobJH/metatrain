@@ -24,6 +24,18 @@ dependencies = [
     "python-hostlist",
     "tqdm",
     "vesin >= 0.5.2", # Because of https://github.com/Luthaf/vesin/pull/119,
+
+    "metatomic-ase",
+    "nvalchemi-toolkit-ops==0.3.0",
+    "huggingface_hub",
+    "hf_xet",
+    "packaging",
+    "platformdirs",
+    "tqdm",
+    "scikit-learn",
+    "pandas",
+    "ase-db-backends",
+    "fairchem-core==2.20.0",
 ]
 
 keywords = ["machine learning", "molecular modeling"]
