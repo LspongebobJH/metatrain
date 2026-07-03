@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
+from torch_scatter import scatter
 
 from .modules.transformer import CartesianTransformer
 from .hypers import model_hypers
@@ -35,10 +36,7 @@ class PET(nn.Module):
     ) -> None:
         super().__init__()
             
-        self.hypers = model_hypers.copy()
-        self.hypers = merge_dict(self.hypers, hypers)
-        
-
+        self.hypers = hypers
         # Cache frequently accessed hyperparameters
         self.cutoff = float(self.hypers['cutoff'])
         self.cutoff_function = self.hypers['cutoff_function']
@@ -83,8 +81,6 @@ class PET(nn.Module):
             ]
         )
 
-        
-        self.num_readout_layers = 1
         self.combination_norms = torch.nn.ModuleList(
             [torch.nn.LayerNorm(2 * self.d_pet) for _ in range(self.num_gnn_layers)]
         )
@@ -99,58 +95,20 @@ class PET(nn.Module):
             ]
         )
         
-        self.node_embedders = torch.nn.ModuleList(
-            [
-                torch.nn.Embedding(num_atomic_species, self.d_node)
-                for _ in range(self.num_readout_layers)
-            ]
-        )
+        self.node_embedder = torch.nn.Embedding(num_atomic_species, self.d_node)
         self.edge_embedder = torch.nn.Embedding(num_atomic_species, self.d_pet)
 
         self.node_heads = torch.nn.ModuleDict()
         self.edge_heads = torch.nn.ModuleDict()
         self.node_last_layers = torch.nn.ModuleDict()
         self.edge_last_layers = torch.nn.ModuleDict()
-        self.last_layer_feature_size = (
-            self.num_readout_layers * self.d_head * self.NUM_FEATURE_TYPES
-        )  # for LLPR
 
         # Simplified outputs
         # Conservative mode: energy (per-system), forces (per-atom), stress (per-system)
         # Non-conservative mode: non_conservative_forces (per-atom), non_conservative_stress (per-system)
-        self.outputs = ["energy", "forces", "stress", "non_conservative_forces", "non_conservative_stress"]
-
-        # Simplified target initialization for dict-based training
-        # Only energy, non_conservative_forces, and non_conservative_stress need heads
-        # forces and stress are derived from energy via autograd
-        self.target_names: List[str] = []
-        
-        for target_name in ['energy', 'non_conservative_forces', 'non_conservative_stress']:
-            self.target_names.append(target_name)
-
-            out_size = output_shapes[target_name]
-
-            # Create node and edge last layers
-            self.node_last_layers[target_name] = nn.ModuleList([
-                nn.ModuleDict({
-                    "default": nn.Linear(self.d_head, out_size, bias=True)
-                })
-                for _ in range(self.num_readout_layers)
-            ])
-
-            self.edge_last_layers[target_name] = nn.ModuleList([
-                nn.ModuleDict({
-                    "default": nn.Linear(self.d_head, out_size, bias=True)
-                })
-                for _ in range(self.num_readout_layers)
-            ])
-
-        # Additive models disabled (removed ZBL, CompositionModel dependencies)
-        # These were handled by the old trainer - dict_trainer doesn't use them
-        self.additive_models = nn.ModuleList()
-
-        # Scaler disabled (dict_trainer has its own Scaler)
-        # self.scaler = None  # Removed
+        self.target_names = ['energy', 'non_conservative_forces', 'non_conservative_stress']
+        for target_name in self.target_names:
+            self._add_output(target_name)
 
         logger.info("PET model initialized successfully")
         logger.info(f"  GNN layers: {self.num_gnn_layers}")
@@ -159,8 +117,6 @@ class PET(nn.Module):
     def forward(
         self,
         batch_dict: Dict[str, torch.Tensor],
-        outputs: List[str],
-        
     ) -> Dict[str, Dict[str, torch.Tensor]]:
         """
         Forward pass that returns simple dicts instead of TensorMaps.
@@ -181,7 +137,7 @@ class PET(nn.Module):
         reverse_neighbor_index = batch_dict["reverse_neighbor_index"]
         cutoff_factors = batch_dict["cutoff_factors"]
         system_indices = batch_dict["system_indices"]
-        sample_indices = batch_dict["sample_indices"]
+        atom_indices = batch_dict["atom_indices"]
 
         return_dict: Dict[str, Dict[str, torch.Tensor]] = {}
 
@@ -222,28 +178,19 @@ class PET(nn.Module):
                     edge_last_layer_features_dict,
                     padding_mask,
                     cutoff_factors,
-                    outputs,
                 )
             )
             atomic_predictions_dict = self._get_output_atomic_predictions_dict(
                 node_atomic_predictions_dict,
                 edge_atomic_predictions_dict,
-                edge_vectors,
                 system_indices,
-                sample_indices,
-                outputs,
             )
 
-            for k, v in atomic_predictions_dict.items():
-                return_dict[k] = v
-
-        # **Post-processing (Evaluation Only)**
-        # TODO: Implement scaler and additive models for dict format
-        # For now, skip post-processing in dict mode
-        if not self.training:
-            pass  # Will implement scaler/additive for dicts later
-
-        return return_dict
+            atomic_predictions_dict['non_conservative_stress'] = process_non_conservative_stress(
+                atomic_predictions_dict['non_conservative_stress'],
+                batch_dict['cells'],
+            )
+        return atomic_predictions_dict
 
     def _feedforward_featurization_impl(
         self, inputs: Dict[str, torch.Tensor], use_manual_attention: bool
@@ -264,7 +211,7 @@ class PET(nn.Module):
         node_features_list: List[torch.Tensor] = []
         edge_features_list: List[torch.Tensor] = []
 
-        input_node_embeddings = self.node_embedders[0](inputs["element_indices_nodes"])
+        input_node_embeddings = self.node_embedder(inputs["element_indices_nodes"])
         input_edge_embeddings = self.edge_embedder(inputs["element_indices_neighbors"])
         for combination_norm, combination_mlp, gnn_layer in zip(
             self.combination_norms, self.combination_mlps, self.gnn_layers, strict=True
@@ -326,22 +273,11 @@ class PET(nn.Module):
         edge_last_layer_features_dict: Dict[str, List[torch.Tensor]] = {}
 
         # Calculating node last layer features
-        for output_name, node_heads in self.node_heads.items():
-            if output_name not in node_last_layer_features_dict:
-                node_last_layer_features_dict[output_name] = []
-            for i, node_head in enumerate(node_heads):
-                node_last_layer_features_dict[output_name].append(
-                    node_head(node_features_list[i])
-                )
-
-        # Calculating edge last layer features
-        for output_name, edge_heads in self.edge_heads.items():
-            if output_name not in edge_last_layer_features_dict:
-                edge_last_layer_features_dict[output_name] = []
-            for i, edge_head in enumerate(edge_heads):
-                edge_last_layer_features_dict[output_name].append(
-                    edge_head(edge_features_list[i])
-                )
+        for output_name in self.target_names:
+            node_head = self.node_heads[output_name]
+            node_last_layer_features_dict[output_name] = node_head(node_features_list[0])
+            edge_head = self.edge_heads[output_name]
+            edge_last_layer_features_dict[output_name] = edge_head(edge_features_list[0])
 
         return node_last_layer_features_dict, edge_last_layer_features_dict
 
@@ -351,7 +287,6 @@ class PET(nn.Module):
         edge_last_layer_features_dict: Dict[str, List[torch.Tensor]],
         padding_mask: torch.Tensor,
         cutoff_factors: torch.Tensor,
-        outputs: Dict[str, Dict],
     ) -> Tuple[
         Dict[str, List[List[torch.Tensor]]], Dict[str, List[List[torch.Tensor]]]
     ]:
@@ -382,56 +317,28 @@ class PET(nn.Module):
         # for each GNN layer, and each last layer can have multiple blocks,
         # we apply each last layer block to each of the last layer features.
 
-        for output_name, node_last_layers in self.node_last_layers.items():
-            if output_name in outputs:
-                node_atomic_predictions_dict[output_name] = torch.jit.annotate(
-                    List[List[torch.Tensor]], []
-                )
-                for i, node_last_layer in enumerate(node_last_layers):
-                    node_last_layer_features = node_last_layer_features_dict[
-                        output_name
-                    ][i]
-                    node_atomic_predictions_by_block: List[torch.Tensor] = []
-                    for node_last_layer_by_block in node_last_layer.values():
-                        node_atomic_predictions_by_block.append(
-                            node_last_layer_by_block(node_last_layer_features)
-                        )
-                    node_atomic_predictions_dict[output_name].append(
-                        node_atomic_predictions_by_block
-                    )
+        for output_name in self.target_names:
+            node_last_layer = self.node_last_layers[output_name]
+            node_atomic_predictions_dict[output_name] = torch.jit.annotate(
+                List[List[torch.Tensor]], []
+            )
+            node_last_layer_features = node_last_layer_features_dict[output_name]
+            node_atomic_predictions_dict[output_name] = node_last_layer(node_last_layer_features)
 
-        # Computing edge atomic predictions. Following the same logic as above,
-        # we (1) iterate over the last layer features and last layer blocks, and (2)
-        # sum the edge features with cutoff factors to get their per-node contribution.
-
-        for output_name, edge_last_layers in self.edge_last_layers.items():
-            if output_name in outputs:
-                edge_atomic_predictions_dict[output_name] = torch.jit.annotate(
-                    List[List[torch.Tensor]], []
-                )
-                for i, edge_last_layer in enumerate(edge_last_layers):
-                    edge_last_layer_features = edge_last_layer_features_dict[
-                        output_name
-                    ][i]
-                    edge_atomic_predictions_by_block: List[torch.Tensor] = []
-                    for edge_last_layer_by_block in edge_last_layer.values():
-                        edge_atomic_predictions = edge_last_layer_by_block(
-                            edge_last_layer_features
+            edge_last_layer = self.edge_last_layers[output_name]
+            edge_atomic_predictions_dict[output_name] = torch.jit.annotate(
+                List[List[torch.Tensor]], []
+            )
+            edge_last_layer_features = edge_last_layer_features_dict[output_name]
+            edge_last_layer_features = edge_last_layer(edge_last_layer_features)
+            expanded_padding_mask = padding_mask[..., None].repeat(
+                            1, 1, edge_last_layer_features.shape[2]
                         )
-                        expanded_padding_mask = padding_mask[..., None].repeat(
-                            1, 1, edge_atomic_predictions.shape[2]
-                        )
-                        edge_atomic_predictions = torch.where(
-                            ~expanded_padding_mask, 0.0, edge_atomic_predictions
-                        )
-                        edge_atomic_predictions_by_block.append(
-                            (edge_atomic_predictions * cutoff_factors[:, :, None]).sum(
-                                dim=1
-                            )
-                        )
-                    edge_atomic_predictions_dict[output_name].append(
-                        edge_atomic_predictions_by_block
-                    )
+            edge_last_layer_features = torch.where(
+                ~expanded_padding_mask, 0.0, edge_last_layer_features
+            )
+            edge_last_layer_features = (edge_last_layer_features * cutoff_factors[:, :, None]).sum(dim=1)
+            edge_atomic_predictions_dict[output_name] = edge_last_layer_features
 
         return node_atomic_predictions_dict, edge_atomic_predictions_dict
 
@@ -439,128 +346,24 @@ class PET(nn.Module):
         self,
         node_atomic_predictions_dict: Dict[str, List[List[torch.Tensor]]],
         edge_atomic_predictions_dict: Dict[str, List[List[torch.Tensor]]],
-        edge_vectors: torch.Tensor,
         system_indices: torch.Tensor,
-        sample_indices: torch.Tensor,
-        outputs: Dict[str, Dict],
     ) -> Dict[str, Dict[str, torch.Tensor]]:
-        """
-        Dict-based version of _get_output_atomic_predictions.
-
-        Returns predictions as simple dicts instead of TensorMaps.
-
-        :return: Dictionary mapping output names to prediction dicts:
-            {
-                "energy": {
-                    "values": torch.Tensor,  # [n_atoms, ...] or [n_systems]
-                    "system_indices": torch.Tensor,  # [n_atoms]
-                    "atom_indices": torch.Tensor,  # [n_atoms]
-                    "per_atom": bool,
-                },
-                ...
-            }
-        """
+        
         atomic_predictions_dict_output: Dict[str, Dict[str, torch.Tensor]] = {}
 
         for output_name in self.target_names:
-            if output_name not in outputs:
-                continue
-
-            # Accumulate predictions from all layers and blocks
-            # For most cases, there's only one block (all atoms treated the same)
-            # For atomic_basis targets, there are multiple blocks (one per atom type)
-
-            node_preds_blocks = node_atomic_predictions_dict[output_name]
-            edge_preds_blocks = edge_atomic_predictions_dict[output_name]
+            node_pred = node_atomic_predictions_dict[output_name]
+            edge_pred = edge_atomic_predictions_dict[output_name]
 
             # Sum over all layers
-            combined_predictions = None
-            for layer_idx in range(len(node_preds_blocks)):
-                node_layer = node_preds_blocks[layer_idx]
-                edge_layer = edge_preds_blocks[layer_idx]
-
-                # For now, assume single block (most common case)
-                # TODO: Handle multi-block case for atomic_basis
-                if len(node_layer) > 1:
-                    raise NotImplementedError(
-                        "Multi-block outputs (atomic_basis) not yet supported in dict mode"
-                    )
-
-                node_pred = node_layer[0]  # [n_atoms, ...]
-                edge_pred = edge_layer[0]  # [n_atoms, ...]
-
-                layer_pred = node_pred + edge_pred
-
-                if combined_predictions is None:
-                    combined_predictions = layer_pred
-                else:
-                    combined_predictions = combined_predictions + layer_pred
-
-            assert combined_predictions is not None
-
-            # Handle special case: non_conservative_stress
-            # This requires symmetrization and volume normalization
-            if output_name == "non_conservative_stress":
-                # combined_predictions shape: [n_atoms, 9] for 9 components of 3x3 matrix
-                # We need to determine num_properties from the shape
-                # For stress: typically 1 property, so output is [n_atoms, 9, 1]
-                if combined_predictions.dim() == 2:
-                    num_properties = 1
-                else:
-                    num_properties = combined_predictions.shape[-1] // 9
-
-                combined_predictions = process_non_conservative_stress(
-                    combined_predictions,
-                    batch_dict,
-                    system_indices,
-                    num_properties,
-                )
-                # Output shape: [n_atoms, 3, 3, num_properties]
-                # Flatten back to [n_atoms, 9*num_properties]
-                combined_predictions = combined_predictions.reshape(
-                    combined_predictions.shape[0], -1
-                )
-            
-            filtered_system_indices = system_indices
-            filtered_atom_indices = sample_indices
-
-            # Check if per-atom or per-system output
-            # Forces and non-conservative outputs are per-atom
-            # Energy and stress are per-system (sum over atoms)
-            per_atom = output_name in ("forces", "non_conservative_forces", "non_conservative_stress")
-
-            if per_atom:
-                # Return per-atom predictions as-is
-                values = combined_predictions
-            else:
-                # Sum over atoms to get per-system predictions
-                # Group by system_indices and sum
-                n_systems = system_indices.max().item() + 1
-                output_shape = list(combined_predictions.shape[1:])
-                summed = torch.zeros(
-                    [n_systems] + output_shape,
-                    dtype=combined_predictions.dtype,
-                    device=combined_predictions.device,
-                )
-
-                for i in range(n_systems):
-                    mask = filtered_system_indices == i
-                    if mask.any():
-                        summed[i] = combined_predictions[mask].sum(dim=0)
-
-                values = summed
-                # For per-system, indices are just system IDs
-                filtered_system_indices = torch.arange(
-                    n_systems, device=values.device, dtype=torch.long
-                )
-                filtered_atom_indices = torch.zeros_like(filtered_system_indices)
-
-            atomic_predictions_dict_output[output_name] = {
-                "values": values,
-                "system_indices": filtered_system_indices,
-                "atom_indices": filtered_atom_indices,
-                "per_atom": per_atom,
-            }
+            # jiahang (NOTE): compared to original metatrain implemetations, 
+            # we don't postprocess non_conservative_stress here, but 
+            # leave postprocessing of both non_conservative_forces and ..._stress to 
+            # the output boundary
+            pred = node_pred + edge_pred
+            if "energy" in output_name or "stress" in output_name:
+                pred = scatter(pred, system_indices, 0)
+            atomic_predictions_dict_output[output_name] = pred
 
         return atomic_predictions_dict_output
 
@@ -627,9 +430,7 @@ class PET(nn.Module):
 
 def process_non_conservative_stress(
     tensor: torch.Tensor,
-    batch_dict: Dict[str, torch.Tensor],
-    system_indices: torch.Tensor,
-    num_properties: int,
+    cells: torch.Tensor,
 ) -> torch.Tensor:
     """
     Symmetrizes and normalizes by the volume rank-2 Cartesian tensors that are meant
@@ -643,19 +444,18 @@ def process_non_conservative_stress(
         cell volume.
     """
     # Reshape to 3x3 matrix per atom
-    tensor_as_three_by_three = tensor.reshape(-1, 3, 3, num_properties)
+    # tensor_as_three_by_three = tensor.reshape(-1, 3, 3)
 
     # Normalize by cell volume from batch_dict
     # cell shape: [n_systems, 3, 3]
-    cell = batch_dict["cell"]
-    volumes = torch.abs(torch.det(cell))  # [n_systems]
+    volumes = torch.abs(torch.det(cells))  # [n_systems]
     # Zero volume can happen due to convention of zero cell
     # vectors for non-periodic directions. The actual volume is +inf
     volumes[volumes == 0.0] = torch.inf
-    volumes_by_atom = volumes[system_indices].unsqueeze(1).unsqueeze(2).unsqueeze(3)
-    tensor_as_three_by_three = tensor_as_three_by_three / volumes_by_atom
+    tensor = tensor / volumes.reshape(-1, 1)
 
     # Symmetrize
+    tensor_as_three_by_three = tensor.reshape(-1, 3, 3)
     tensor_as_three_by_three = (
         tensor_as_three_by_three + tensor_as_three_by_three.transpose(1, 2)
     ) / 2.0

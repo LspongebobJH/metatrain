@@ -1,3 +1,5 @@
+# jiahang (TODO): hypers a bit confusing in the usage.
+
 model_hypers = {
     "cutoff": 4.5,
     # Cutoff radius for neighbor search.
@@ -103,8 +105,15 @@ trainer_hypers = {
 
     "use_validation": True,
     # Whether to use validation if a validation set is available
-
-    "atomic_baseline": {},
+    "target_normalizer": {
+        "atomic_baseline": {},
+        "fixed_scaling_weights": {
+            "energy": None,
+            "forces": None,
+            "stress": None
+        },
+    },
+    
     # Per-target atomic baselines.
     # Example:
     # {"energy": {1: -0.5, 6: -10.0}}
@@ -116,7 +125,7 @@ trainer_hypers = {
     "scale_targets": True,
     # Normalize targets to unit standard deviation during training
 
-    "fixed_scaling_weights": {},
+    
     # Fixed weights passed to Scaler.train_model(..., fixed_weights=...)
 
     "per_structure_targets": [],
@@ -176,7 +185,8 @@ trainer_hypers = {
     },
     # Fine-tuning configuration
 
-    "checkpoint_dir": "./outputs"
+    "checkpoint_dir": "./outputs",
+    "targets": ["energy", "forces", "stress", "non_conservative_forces", "non_conservative_stress"],
 }
 
 data_hypers = {

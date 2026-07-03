@@ -11,22 +11,9 @@ import torch
 from fairchem.core.datasets import AseDBDataset
 from ase import Atoms
 from .utils import _resolve_aselmdb_src
-
-
-def atoms_to_simple_system(atoms: Atoms) -> dict:
-    """Convert ASE Atoms to dict."""
-    positions = torch.tensor(atoms.positions, dtype=torch.float64)
-    types = torch.tensor(atoms.numbers, dtype=torch.int32)
-    cell = torch.tensor(atoms.cell.array, dtype=torch.float64)
-    pbc = torch.tensor(atoms.pbc, dtype=torch.bool)
-
-    return {
-        "positions": positions,
-        "types": types,
-        "cell": cell,
-        "pbc": pbc
-    }
-
+from torch_geometric.data import Data
+import numpy as np
+import vesin
 
 def extract_targets_from_atoms(
     atoms: Atoms,
@@ -45,42 +32,38 @@ def extract_targets_from_atoms(
         - TensorMap stored forces as NEGATIVE gradients
         - This is the CORRECT physical representation
     """
-    targets = {}
-
-    if atoms.calc is None:
-        return targets
 
     results = atoms.calc.results
-
-    # Energy
-    if "energy" in results:
-        energy = results["energy"]
-        targets["energy"] = torch.tensor([energy], dtype=torch.float64)
+    energy = results["energy"]
 
     # Forces (POSITIVE, physical convention)
-    if "forces" in results:
-        forces = results["forces"]
-        targets["forces"] = torch.tensor(forces, dtype=torch.float64)
+    forces = results["forces"]
 
     # Stress (full 3x3 tensor)
-    if "stress" in results:
-        stress = results["stress"]
-        # ASE stores stress as [xx, yy, zz, yz, xz, xy] (Voigt notation)
-        # Convert to full 3x3 tensor
-        if len(stress) == 6:
-            stress_3x3 = torch.zeros(3, 3, dtype=torch.float64)
-            stress_3x3[0, 0] = stress[0]  # xx
-            stress_3x3[1, 1] = stress[1]  # yy
-            stress_3x3[2, 2] = stress[2]  # zz
-            stress_3x3[1, 2] = stress_3x3[2, 1] = stress[3]  # yz
-            stress_3x3[0, 2] = stress_3x3[2, 0] = stress[4]  # xz
-            stress_3x3[0, 1] = stress_3x3[1, 0] = stress[5]  # xy
-            targets["stress"] = stress_3x3
-        else:
-            targets["stress"] = torch.tensor(stress, dtype=torch.float64).reshape(3, 3)
+    
+    stress = results["stress"]
+    # ASE stores stress as [xx, yy, zz, yz, xz, xy] (Voigt notation)
+    # Convert to full 3x3 tensor
+    if len(stress) == 6:
+        stress_3x3 = np.zeros((3, 3))
+        stress_3x3[0, 0] = stress[0]  # xx
+        stress_3x3[1, 1] = stress[1]  # yy
+        stress_3x3[2, 2] = stress[2]  # zz
+        stress_3x3[1, 2] = stress_3x3[2, 1] = stress[3]  # yz
+        stress_3x3[0, 2] = stress_3x3[2, 0] = stress[4]  # xz
+        stress_3x3[0, 1] = stress_3x3[1, 0] = stress[5]  # xy
+        stress = stress_3x3
+    else:
+        stress = np.array(stress).reshape(3, 3)
 
-    return targets
+    return energy, forces, stress
 
+def val_to_grads(forces, stress, cell):
+    force_grads = -forces
+    v = np.abs(np.linalg.det(cell))
+    stress_grads = v * stress
+
+    return force_grads, stress_grads
 
 class AseDBDatasetCustomized(AseDBDataset):
     """
@@ -94,9 +77,11 @@ class AseDBDatasetCustomized(AseDBDataset):
 
     def __init__(
         self,
+        cutoff: float,
         *args,
         **kwargs,
     ):
+        self.cutoff = cutoff
         kwargs = kwargs.copy()
         kwargs['config']['src'] = _resolve_aselmdb_src(kwargs['config']['src'])
         super().__init__(*args, **kwargs)
@@ -111,64 +96,31 @@ class AseDBDatasetCustomized(AseDBDataset):
                 - "targets": Dict[str, torch.Tensor] of training targets
         """
         atoms = self.get_atoms(idx)
+        i, j, S, D = vesin.ase_neighbor_list("ijSD", atoms, self.cutoff)
+        energy, forces, stress = extract_targets_from_atoms(atoms)
+        force_grads, stress_grads = val_to_grads(forces, stress, atoms.cell.array)
+        dtype = torch.get_default_dtype()
+        data = Data(
+            pos=torch.as_tensor(atoms.positions, dtype=dtype),
+            types=torch.as_tensor(atoms.numbers-1, dtype=torch.int32), # jiahang (NOTE): -1 since types start from 1. it's easier if start from 0.
+            cell=torch.as_tensor(np.expand_dims(atoms.cell.array, 0), dtype=dtype),
+            pbc=torch.as_tensor(np.expand_dims(atoms.pbc, 0), dtype=torch.bool),
+            edge_index=torch.as_tensor(np.stack([i, j]), dtype=torch.int32),
+            cell_shifts=torch.as_tensor(S, dtype=dtype),
+            dist=torch.as_tensor(D, dtype=dtype),
+            num_nodes_=torch.tensor([len(atoms)], dtype=torch.int32),
+            num_edges_=torch.tensor([len(i)], dtype=torch.int32),
+            edge_batch=torch.zeros((len(i)), dtype=torch.int32),
 
-        # Convert to System
-        system = atoms_to_simple_system(atoms)
+            energy=torch.as_tensor([energy], dtype=dtype),
+            forces=torch.as_tensor(forces, dtype=dtype),
+            stress=torch.as_tensor(np.expand_dims(stress, 0), dtype=dtype),
 
-        # Extract targets
-        targets = extract_targets_from_atoms(atoms)
+            force_grads=torch.as_tensor(force_grads, dtype=dtype),
+            stress_grads=torch.as_tensor(np.expand_dims(stress_grads, 0), dtype=dtype),
+        )
+        data.num_nodes = len(atoms)
 
-        return {
-            "system": system,
-            "targets": targets,
-        }
+        return data
+    
 
-
-def simple_collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """
-    Collate function for AseDBDatasetCustomized.
-
-    Concatenates multiple samples into a batched format.
-
-    Args:
-        batch: List of samples from __getitem__
-
-    Returns:
-        Dictionary with batched tensors:
-            - "systems": List[System] (not concatenated yet)
-            - "targets": Dict[str, torch.Tensor] (concatenated appropriately)
-    """
-
-    # Collect all target names
-    systems = []
-    target_names = set()
-    for sample in batch:
-        systems.append(sample["system"])
-        target_names.update(sample["targets"].keys())
-
-    # Batch targets
-    batched_targets = {}
-
-    for target_name in target_names:
-        target_list = [sample["targets"][target_name] for sample in batch
-                       if target_name in sample["targets"]]
-
-        if not target_list:
-            continue
-
-        if target_name == "energy":
-            # Stack energies: [batch_size]
-            batched_targets["energy"] = torch.cat(target_list)
-
-        elif target_name == "forces":
-            # Concatenate forces: [total_atoms, 3]
-            batched_targets["forces"] = torch.cat(target_list, dim=0)
-
-        elif target_name == "stress":
-            # Stack stress: [batch_size, 3, 3]
-            batched_targets["stress"] = torch.stack(target_list, dim=0)
-
-    return {
-        "systems": systems,
-        "targets": batched_targets,
-    }

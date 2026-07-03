@@ -25,6 +25,10 @@ dependencies = [
     "tqdm",
     "vesin >= 0.5.2", # Because of https://github.com/Luthaf/vesin/pull/119,
     "fairchem-core==2.20.0",
+    "torch-geometric==2.8.0",
+    "pyg-lib==0.6.0+pt28cu128",
+    "torch-scatter==2.1.2+pt28cu128",
+    "torch-sparse==0.6.18+pt28cu128"
 ]
 
 keywords = ["machine learning", "molecular modeling"]
@@ -55,6 +59,10 @@ changelog = "https://metatensor.github.io/metatrain/latest/dev-docs/changelog.ht
 mtt = "metatrain.__main__:main"
 
 ### ======================================================================== ###
+
+[tool.uv]
+# Add the PyG wheel index as an extra index URL
+extra-index-url = ["https://data.pyg.org/whl/torch-2.9.0+cu128.html"]
 
 [build-system]
 requires = [

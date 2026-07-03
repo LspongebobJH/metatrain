@@ -133,12 +133,8 @@ class RMSEAccumulatorDict:
 
             pred_data = predictions[key]
 
-            # Get values
-            target_values = target_data["values"]
-            pred_values = pred_data["values"]
-
             # Compute squared errors
-            squared_errors = (pred_values - target_values) ** 2
+            squared_errors = (pred_data - target_data) ** 2
             sum_squared = squared_errors.sum().item()
             n_elements = squared_errors.numel()
 
@@ -205,12 +201,8 @@ class MAEAccumulatorDict:
 
             pred_data = predictions[key]
 
-            # Get values
-            target_values = target_data["values"]
-            pred_values = pred_data["values"]
-
             # Compute absolute errors
-            abs_errors = torch.abs(pred_values - target_values)
+            abs_errors = torch.abs(pred_data - target_data)
             sum_abs = abs_errors.sum().item()
             n_elements = abs_errors.numel()
 
@@ -237,11 +229,6 @@ class MAEAccumulatorDict:
         finalized = {}
         for key, (sum_abs, n_elements) in self.information.items():
             mae = sum_abs / n_elements
-
-            # Convert stress to GPa
-            if "stress" in key:
-                mae /= GPa
-
             finalized[f"{key} MAE"] = mae
 
         return finalized

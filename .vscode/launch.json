@@ -17,6 +17,7 @@
             "request": "launch",
             "program": "train.py",
             "console": "integratedTerminal",
+            "justMyCode": false,
             "args": [
                 "--config",
                 "configs/pet-omat-xs-v1.0.0-lr-1e-3.yaml"

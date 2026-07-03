@@ -23,16 +23,21 @@ import os
 from pathlib import Path
 from typing import Dict
 import torch
-from torch.utils.data import DataLoader, DistributedSampler
+from torch.utils.data import DistributedSampler
+from torch_geometric.loader import DataLoader
+
 from omegaconf import OmegaConf
 import numpy as np
 import random
 
 from metatrain.pet import PET
 from metatrain.pet.trainer import Trainer
-from metatrain.pet.ase_dataloader import AseDBDatasetCustomized, simple_collate_fn
+from metatrain.pet.ase_dataloader import AseDBDatasetCustomized
 from metatrain.pet.hypers import trainer_hypers, model_hypers, data_hypers, envs
 from metatrain.pet.utils import merge_dict
+import os
+
+DEBUG = os.environ.get("DEBUG", False)
 
 # Setup logging
 logging.basicConfig(
@@ -122,18 +127,20 @@ def create_model(config: dict) -> PET:
     return model
 
 
-def create_dataloader(envs: dict, data_hypers: dict, trainer_hypers: dict) -> tuple:
+def create_dataloader(envs: dict, data_hypers: dict, trainer_hypers: dict, model_hypers: dict) -> tuple:
     """Create dataloader from config using get_dataset."""
     # Convert to OmegaConf for compatibility
     
     batch_size = trainer_hypers['batch_size']
     num_workers = trainer_hypers['num_workers']
     distributed = trainer_hypers['distributed']
+    cutoff = model_hypers['cutoff']
 
     logger.info(f"Loading dataset from {data_hypers['read_from']}")
 
     # Use get_dataset to load the data
     dataset = AseDBDatasetCustomized(
+        cutoff=cutoff,
         config={"src": data_hypers['read_from']},
     )
 
@@ -154,9 +161,8 @@ def create_dataloader(envs: dict, data_hypers: dict, trainer_hypers: dict) -> tu
             dataset=dataset,
             batch_size=batch_size,
             sampler=sampler,
-            shuffle=(sampler is None),
+            shuffle=(sampler is None and DEBUG is False),
             drop_last=(sampler is None),
-            collate_fn=simple_collate_fn,
             num_workers=num_workers,
         )
 
@@ -191,6 +197,7 @@ def main(
     data_hypers,
     envs
 ):
+    torch.set_default_dtype(torch.float64)
     model_hypers = model_hypers.copy()
     trainer_hypers = trainer_hypers.copy()
     data_hypers = data_hypers.copy()
@@ -217,7 +224,7 @@ def main(
 
     # Create dataloader first to get target_info
     logger.info("Creating dataloader...")
-    train_loader = create_dataloader(envs, data_hypers, trainer_hypers)
+    train_loader = create_dataloader(envs, data_hypers, trainer_hypers, model_hypers)
 
     # Create model
     logger.info("Creating model...")
