@@ -104,7 +104,6 @@ def get_dataset(
         # direct targets. Conservative gradients and non-conservative direct targets
         # are independent and may be present together.
         target_info_dictionary = dataset.target_info
-        dataset[0]
         extra_data_info_dictionary = {}
 
     elif Path(read_from).is_dir():  # memmap dataset
